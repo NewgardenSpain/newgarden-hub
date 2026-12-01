@@ -950,7 +950,7 @@ form.addEventListener('submit',async event=>{{event.preventDefault();if(!editTar
 
 @app.get('/products/batch',response_class=HTMLResponse)
 def batch_products_page():
-    body='''<main class="wrap"><h1>Campaña de traducción por SKU</h1><p class="lede">Elige varios SKU y, si quieres, solo los campos que te interesan para esta campaña. El servicio prepara las propuestas de un producto cada vez, en segundo plano (puedes cerrar esta página), y las deja en <a href="/translation-batches">Revisión de lotes</a>. Sigue el avance en <a href="/translation-campaigns">Campañas</a>. Por defecto las traducciones se escriben directamente en Shopify, donde se revisan después; si desmarcas esa opción, nada se escribe hasta que alguien revise, apruebe y aplique.</p><section class="card"><form id="batch-form"><div class="field"><label for="skus">SKU (uno por línea o separados por coma)</label><textarea id="skus" required maxlength="200000" placeholder="NG-1234&#10;NG-5678"></textarea></div><div class="field"><label for="sku-file">…o carga un archivo Excel (.xlsx), CSV o TXT con los SKU</label><input id="sku-file" type="file" accept=".xlsx,.xlsm,.csv,.txt"><p class="muted">Se usa la columna con cabecera “SKU”; si no la hay, la primera columna. Los SKU leídos se añaden al cuadro de arriba para que puedas revisarlos. Máximo 5.000 SKU.</p></div><div class="grid"><fieldset class="field"><legend>Tiendas destino</legend><p class="muted">Selecciona una o varias; sin selección se usan todas.</p><div id="target-stores">Cargando tiendas…</div></fieldset><fieldset class="field"><legend>Locales destino</legend><p class="muted">Selecciona locales disponibles en cualquiera de las tiendas; sin selección se usan todos.</p><div id="target-locales">Selecciona primero las tiendas.</div></fieldset></div><fieldset class="field"><legend>Crear si no existe</legend><p class="muted">En las tiendas marcadas, si el producto no se encuentra por SKU, se prepara su creación como producto <strong>archivado</strong> con los datos de ES traducidos (título, descripción, SEO, handle, variantes con SKU, código de barras y precio de ES sin conversión, imágenes y metacampos). Se crea directamente, sin pasar por aprobación: al quedar archivado, no se publica y se revisa en Shopify. Después se preparan las traducciones de sus demás locales.</p><div id="create-stores">Cargando tiendas…</div></fieldset><fieldset class="field"><legend>Campos a traducir</legend><label><input type="checkbox" class="field-choice" value="title" checked style="width:auto"> Título</label><br><label><input type="checkbox" class="field-choice" value="handle" checked style="width:auto"> Slug (handle)</label><br><label><input type="checkbox" class="field-choice" value="descriptionHtml" checked style="width:auto"> Descripción</label><br><label><input type="checkbox" class="field-choice" value="seo.title" checked style="width:auto"> SEO · título</label><br><label><input type="checkbox" class="field-choice" value="seo.description" checked style="width:auto"> SEO · descripción</label><br><label><input type="checkbox" class="field-choice" value="metafield:custom.descripcion_corta,metafield:newgarden.descripcion_corta_variante" style="width:auto"> Descripción corta (metacampo)</label><br><label><input type="checkbox" class="field-choice" value="metafield:newgarden.faq,metafield:newgarden.faq_variante" style="width:auto"> FAQs (metacampo)</label><br><label><input type="checkbox" class="field-choice" value="metafield:newgarden.meta_titulo_variante" style="width:auto"> Meta título SEO (metacampo)</label><br><label><input type="checkbox" class="field-choice" value="metafield:newgarden.meta_descripcion_variante" style="width:auto"> Meta descripción SEO (metacampo)</label><br><label><input type="checkbox" class="field-choice" value="metafields" style="width:auto"> Todos los metacampos (producto y variantes)</label><div id="meta-picker" class="field"><p class="muted" id="meta-status">Cargando metacampos de ES…</p></div><details class="field"><summary>Añadir metacampos a mano</summary><label for="meta-fields">Metacampos adicionales (<code>namespace.key</code>, uno por línea)</label><textarea id="meta-fields" rows="3" maxlength="4000" placeholder="custom.ficha_tecnica"></textarea></details><label><input type="checkbox" id="variant-only" checked style="width:auto"> Metacampos de variante: solo las variantes de los SKU indicados (si no, se traducen las de todas las variantes del producto)</label></fieldset><fieldset class="field"><legend>Destino de las traducciones</legend><label><input type="checkbox" id="auto-apply" checked style="width:auto"> Traducir y subir directamente a Shopify (la revisión se hace en Shopify)</label></fieldset><p id="batch-status" class="muted" role="status" aria-live="polite"></p><div class="actions"><button id="prepare-batch" type="submit">Preparar lotes para revisión</button><button id="cancel-batch" type="button" class="secondary" hidden>Detener</button><a class="button secondary" href="/products">Volver al explorador</a></div><p class="muted">La preparación consulta Shopify y DeepL y guarda los lotes en el hub; con «subir directamente» también escribe las traducciones en Shopify. Las listas largas se procesan automáticamente de 50 en 50 hasta terminar; mantén esta pestaña abierta mientras tanto.</p></form></section><section id="batch-results" aria-live="polite"></section></main><script>
+    body='''<main class="wrap"><h1>Campaña de traducción por SKU</h1><p class="lede">Elige varios SKU y, si quieres, solo los campos que te interesan para esta campaña. El servicio prepara las propuestas de un producto cada vez, en segundo plano (puedes cerrar esta página), y las deja en <a href="/translation-batches">Revisión de lotes</a>. Sigue el avance en <a href="/translation-campaigns">Campañas</a>. Por defecto las traducciones se escriben directamente en Shopify, donde se revisan después; si desmarcas esa opción, nada se escribe hasta que alguien revise, apruebe y aplique.</p><section class="card"><form id="batch-form"><div class="field"><label for="skus">SKU (uno por línea o separados por coma)</label><textarea id="skus" required maxlength="200000" placeholder="NG-1234&#10;NG-5678"></textarea></div><div class="field"><label for="sku-file">…o carga un archivo Excel (.xlsx), CSV o TXT con los SKU</label><input id="sku-file" type="file" accept=".xlsx,.xlsm,.csv,.txt"><p class="muted">Se usa la columna con cabecera “SKU”; si no la hay, la primera columna. Los SKU leídos se añaden al cuadro de arriba para que puedas revisarlos. Máximo 5.000 SKU.</p></div><div class="grid"><fieldset class="field"><legend>Tiendas destino</legend><p class="muted">Selecciona una o varias; sin selección se usan todas.</p><div id="target-stores">Cargando tiendas…</div></fieldset><fieldset class="field"><legend>Locales destino</legend><p class="muted">Selecciona locales disponibles en cualquiera de las tiendas; sin selección se usan todos.</p><div id="target-locales">Selecciona primero las tiendas.</div></fieldset></div><fieldset class="field"><legend>Crear si no existe</legend><p class="muted">En las tiendas marcadas, si el producto no se encuentra por SKU, se prepara su creación como producto <strong>archivado</strong> con los datos de ES traducidos (título, descripción, SEO, handle, variantes con SKU, código de barras y precio de ES sin conversión, todas las imágenes, la foto/galería asociada a cada variante y metacampos). Se crea directamente, sin pasar por aprobación: al quedar archivado, no se publica y se revisa en Shopify. Después se preparan las traducciones de sus demás locales.</p><div id="create-stores">Cargando tiendas…</div></fieldset><fieldset class="field"><legend>Campos a traducir</legend><label><input type="checkbox" class="field-choice" value="title" checked style="width:auto"> Título</label><br><label><input type="checkbox" class="field-choice" value="handle" checked style="width:auto"> Slug (handle)</label><br><label><input type="checkbox" class="field-choice" value="descriptionHtml" checked style="width:auto"> Descripción</label><br><label><input type="checkbox" class="field-choice" value="seo.title" checked style="width:auto"> SEO · título</label><br><label><input type="checkbox" class="field-choice" value="seo.description" checked style="width:auto"> SEO · descripción</label><br><label><input type="checkbox" class="field-choice" value="metafield:custom.descripcion_corta,metafield:newgarden.descripcion_corta_variante" style="width:auto"> Descripción corta (metacampo)</label><br><label><input type="checkbox" class="field-choice" value="metafield:newgarden.faq,metafield:newgarden.faq_variante" style="width:auto"> FAQs (metacampo)</label><br><label><input type="checkbox" class="field-choice" value="metafield:newgarden.meta_titulo_variante" style="width:auto"> Meta título SEO (metacampo)</label><br><label><input type="checkbox" class="field-choice" value="metafield:newgarden.meta_descripcion_variante" style="width:auto"> Meta descripción SEO (metacampo)</label><br><label><input type="checkbox" class="field-choice" value="metafields" style="width:auto"> Todos los metacampos (producto y variantes)</label><div id="meta-picker" class="field"><p class="muted" id="meta-status">Cargando metacampos de ES…</p></div><details class="field"><summary>Añadir metacampos a mano</summary><label for="meta-fields">Metacampos adicionales (<code>namespace.key</code>, uno por línea)</label><textarea id="meta-fields" rows="3" maxlength="4000" placeholder="custom.ficha_tecnica"></textarea></details><label><input type="checkbox" id="variant-only" checked style="width:auto"> Metacampos de variante: solo las variantes de los SKU indicados (si no, se traducen las de todas las variantes del producto)</label></fieldset><fieldset class="field"><legend>Destino de las traducciones</legend><label><input type="checkbox" id="auto-apply" checked style="width:auto"> Traducir y subir directamente a Shopify (la revisión se hace en Shopify)</label></fieldset><p id="batch-status" class="muted" role="status" aria-live="polite"></p><div class="actions"><button id="prepare-batch" type="submit">Preparar lotes para revisión</button><button id="cancel-batch" type="button" class="secondary" hidden>Detener</button><a class="button secondary" href="/products">Volver al explorador</a></div><p class="muted">La preparación consulta Shopify y DeepL y guarda los lotes en el hub; con «subir directamente» también escribe las traducciones en Shopify. Las listas largas se procesan automáticamente de 50 en 50 hasta terminar; mantén esta pestaña abierta mientras tanto.</p></form></section><section id="batch-results" aria-live="polite"></section></main><script>
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const storeBox=document.querySelector('#target-stores'),localeBox=document.querySelector('#target-locales'),status=document.querySelector('#batch-status'),results=document.querySelector('#batch-results');let availableStores=[];
 async function fetchJSON(url,options){const r=await fetch(url,options);let data={};try{data=await r.json()}catch{}if(!r.ok)throw new Error(typeof data.detail==='string'?data.detail:'Error al procesar la solicitud');return data}
@@ -1833,11 +1833,34 @@ CREATE_ITEM_KEY='__create_product__'
 CREATE_TRANSLATE_TYPES={'single_line_text_field','multi_line_text_field','rich_text_field','list.single_line_text_field','list.multi_line_text_field'}
 CREATE_COPY_TYPES={'number_integer','number_decimal','boolean','date','date_time','dimension','weight','volume','rating','color','url','json','money','link'}
 TARGET_DEFINITIONS_QUERY='query TargetDefinitions($ownerType: MetafieldOwnerType!) { metafieldDefinitions(ownerType: $ownerType, first: 250) { nodes { namespace key name type { name } validations { name value } } pageInfo { hasNextPage } } }'
-SOURCE_COMMERCIAL_QUERY='query SourceCommercial($id: ID!, $after: String) { product(id: $id) { options { name position values } variants(first: 100, after: $after) { nodes { id sku price compareAtPrice } pageInfo { hasNextPage endCursor } } } }'
+SOURCE_COMMERCIAL_QUERY='query SourceCommercial($id: ID!, $after: String) { product(id: $id) { options { name position values } variants(first: 100, after: $after) { nodes { id sku price compareAtPrice media(first: 50) { nodes { id } } } pageInfo { hasNextPage endCursor } } } }'
+SOURCE_MEDIA_QUERY='query SourceMedia($id: ID!, $after: String) { product(id: $id) { media(first: 100, after: $after) { nodes { id mediaContentType alt ... on MediaImage { image { url } } } pageInfo { hasNextPage endCursor } } } }'
+CREATED_MEDIA_QUERY='query CreatedMedia($id: ID!) { product(id: $id) { media(first: 250) { nodes { id } } variants(first: 250) { nodes { id sku } pageInfo { hasNextPage } } } }'
+MEDIA_STATUS_QUERY='query MediaStatus($ids: [ID!]!) { nodes(ids: $ids) { ... on MediaImage { id status } } }'
+APPEND_VARIANT_MEDIA_MUTATION='mutation AppendVariantMedia($productId: ID!, $variantMedia: [ProductVariantAppendMediaInput!]!) { productVariantAppendMedia(productId: $productId, variantMedia: $variantMedia) { productVariants { id } userErrors { field message } } }'
 CREATE_PRODUCT_MUTATION='mutation CreateArchivedProduct($product: ProductCreateInput!, $media: [CreateMediaInput!]) { productCreate(product: $product, media: $media) { product { id status variants(first: 1) { nodes { id } } } userErrors { field message } } }'
 CREATE_VARIANTS_MUTATION='mutation CreateVariants($productId: ID!, $variants: [ProductVariantsBulkInput!]!, $strategy: ProductVariantsBulkCreateStrategy) { productVariantsBulkCreate(productId: $productId, variants: $variants, strategy: $strategy) { productVariants { id } userErrors { field message } } }'
 UPDATE_VARIANTS_MUTATION='mutation UpdateDefaultVariant($productId: ID!, $variants: [ProductVariantsBulkInput!]!) { productVariantsBulkUpdate(productId: $productId, variants: $variants) { productVariants { id } userErrors { field message } } }'
 DELETE_PRODUCT_MUTATION='mutation RollbackProduct($input: ProductDeleteInput!) { productDelete(input: $input) { deletedProductId userErrors { field message } } }'
+
+GALLERY_APP_URL=os.getenv('GALLERY_APP_URL','https://galeria-de-variantes.vercel.app').rstrip('/')
+
+def gallery_app_call(method,params=None,body=None):
+    """Llama a /api/variant-galleries de la app «galería de variantes» (los metacampos $app solo los lee/escribe esa app)."""
+    key=os.getenv('GALLERY_API_KEY','').strip()
+    if not key: raise HTTPException(503,'GALLERY_API_KEY no está configurada en el hub')
+    url=GALLERY_APP_URL+'/api/variant-galleries'+('?'+urlencode(params) if params else '')
+    req=urllib.request.Request(url,data=json.dumps(body).encode() if body is not None else None,method=method,
+      headers={'Authorization':'Bearer '+key,'Content-Type':'application/json','User-Agent':'newgarden-content-hub'})
+    try:
+        with urllib.request.urlopen(req,timeout=60) as response: return json.loads(response.read())
+    except urllib.error.HTTPError as exc:
+        try: payload=json.loads(exc.read())
+        except Exception: payload={}
+        if method=='POST' and isinstance(payload,dict) and 'results' in payload: return payload  # 207: resultado parcial por variante
+        raise HTTPException(502,f"App de galería {exc.code}: {(payload.get('error') if isinstance(payload,dict) else None) or 'sin detalle'}")
+    except (urllib.error.URLError,TimeoutError,ValueError) as exc:
+        raise HTTPException(502,f'No se pudo contactar con la app de galería: {exc}')
 
 def shopify_stores_by_code(code):
     store=next((s for s in shopify_stores() if s['code']==code and s['token']),None)
@@ -1893,6 +1916,13 @@ def build_product_creation(store_code,source_gid,locale,source_locale,allowed_sk
         options=data.get('options') or options
         connection=data.get('variants') or {}
         commercial.update((v['id'],v) for v in connection.get('nodes',[]))
+        page=connection.get('pageInfo') or {}
+        if not page.get('hasNextPage') or not page.get('endCursor'): break
+        after=page['endCursor']
+    source_media=[]; after=None
+    while True:
+        connection=(shopify_graphql(source_store['domain'],source_store['token'],SOURCE_MEDIA_QUERY,{'id':source_gid,'after':after}).get('product') or {}).get('media') or {}
+        source_media.extend(connection.get('nodes',[]))
         page=connection.get('pageInfo') or {}
         if not page.get('hasNextPage') or not page.get('endCursor'): break
         after=page['endCursor']
@@ -1963,9 +1993,31 @@ def build_product_creation(store_code,source_gid,locale,source_locale,allowed_sk
         item={'price':price.get('price'),'compareAtPrice':price.get('compareAtPrice'),'barcode':v.get('barcode') or None,'inventoryItem':{'sku':v.get('sku')} if v.get('sku') else None,'metafields':convert_metafields(v.get('metafields',{}).get('nodes',[]),'PRODUCTVARIANT') or None}
         if not default_variant: item['optionValues']=[{'optionName':tr(sel['name'],'option_name'),'name':tr(sel['value'],'option_value')} for sel in v.get('selectedOptions',[])]
         variants.append({k:val for k,val in item.items() if val is not None})
-    media=[{'originalSource':i['url'],'alt':tr(i.get('altText') or '','image_alt'),'mediaContentType':'IMAGE'} for i in source.get('images',{}).get('nodes',[]) if i.get('url')]
+    # Todas las imágenes del producto (en su orden) y, por SKU, las posiciones de las que tiene asociadas cada variante.
+    media=[]; media_index={}
+    for m in source_media:
+        url=((m.get('image') or {}).get('url')) if m.get('mediaContentType')=='IMAGE' else None
+        if not url: continue
+        media_index[m['id']]=len(media)
+        media.append({'originalSource':url,'alt':tr(m.get('alt') or '','image_alt'),'mediaContentType':'IMAGE'})
+    variant_gallery={}
+    try:
+        gallery_rows=gallery_app_call('GET',{'shop':source_store['domain'],'productId':source_gid}).get('variants') or []
+        chosen_skus={(v.get('sku') or '').strip().casefold() for v in chosen}
+        for g in gallery_rows:
+            sku=(g.get('sku') or '').strip()
+            if sku.casefold() not in chosen_skus or not (g.get('mediaIds') or g.get('videos')): continue
+            idx=[media_index[m] for m in g.get('mediaIds') or [] if m in media_index]
+            if len(idx)!=len(g.get('mediaIds') or []): warnings.append(f'Galería de {sku}: alguna foto ya no está en el producto de ES y se omitió')
+            variant_gallery[sku]={'idx':idx,'videos':g.get('videos') or []}
+    except HTTPException as exc:
+        warnings.append(f'Galería de variantes de ES no copiada: {exc.detail}')
+    variant_media={}
+    for v in chosen:
+        idx=[media_index[m['id']] for m in (commercial.get(v['id'],{}).get('media') or {}).get('nodes',[]) if m['id'] in media_index]
+        if idx and v.get('sku'): variant_media[v['sku']]=idx
     return {'kind':'create_product','store':store_code,'locale':locale,'source_product_gid':source_gid,'skus':[v['sku'] for v in chosen if v.get('sku')],
-      'default_variant':default_variant,'product':product,'media':media,'variants':variants,'warnings':warnings}
+      'default_variant':default_variant,'product':product,'media':media,'variant_media':variant_media,'variant_gallery':variant_gallery,'variants':variants,'warnings':warnings}
 
 def creation_summary(spec):
     product=spec['product']
@@ -1973,7 +2025,7 @@ def creation_summary(spec):
       f"Proveedor: {product.get('vendor','')} · Tipo: {product.get('productType','')} · Etiquetas: {', '.join(product.get('tags',[]))}",
       f"SEO: {product.get('seo',{}).get('title','')} | {product.get('seo',{}).get('description','')}",
       f"Variantes ({len(spec['variants'])}): "+'; '.join(f"{(v.get('inventoryItem') or {}).get('sku','sin SKU')} · precio {v.get('price')}"+(' · '+'/'.join(o['name'] for o in v.get('optionValues',[])) if v.get('optionValues') else '') for v in spec['variants'][:15])+(' …' if len(spec['variants'])>15 else ''),
-      f"Imágenes: {len(spec['media'])} · Metacampos de producto: {len(product.get('metafields',[]))}",'Precio copiado de ES sin conversión de moneda.']
+      f"Imágenes: {len(spec['media'])} (foto de {len(spec.get('variant_media',{}))} variantes; galería de {len(spec.get('variant_gallery',{}))}) · Metacampos de producto: {len(product.get('metafields',[]))}",'Precio copiado de ES sin conversión de moneda.']
     lines+=['Aviso: '+w for w in spec.get('warnings',[])]
     lines+=['','Descripción:',product.get('descriptionHtml','')]
     return '\n'.join(lines)
@@ -1983,6 +2035,62 @@ def _shopify_mutation(store,query,variables,root):
     errors=result.get('userErrors',[])
     if errors: raise HTTPException(400,'Shopify: '+'; '.join(e.get('message','error') for e in errors)[:500])
     return result
+
+def associate_variant_media(store,gid,spec,timeout=180):
+    """Reproduce en el producto recién creado la asociación variante↔imágenes de ES (las posiciones vienen en spec['variant_media']).
+    Shopify solo deja asociar imágenes ya procesadas (READY), así que se espera a que terminen de descargarse."""
+    created=shopify_graphql(store['domain'],store['token'],CREATED_MEDIA_QUERY,{'id':gid}).get('product') or {}
+    media_ids=[m['id'] for m in created.get('media',{}).get('nodes',[])]
+    warnings=[]
+    if len(media_ids)!=len(spec['media']):
+        return {'variant_media_warnings':[f"Fotos de variante no asociadas: se esperaban {len(spec['media'])} imágenes y el producto tiene {len(media_ids)}"]}
+    by_sku={(v.get('sku') or '').strip().casefold():v['id'] for v in created.get('variants',{}).get('nodes',[]) if v.get('sku')}
+    gallery=spec.get('variant_gallery') or {}
+    wanted={i for idx in spec['variant_media'].values() for i in idx}|{i for g in gallery.values() for i in g['idx']}
+    ready=set(); failed=set(); deadline=time.time()+timeout
+    pending=[media_ids[i] for i in sorted(wanted)]
+    while pending and time.time()<deadline:
+        status={}
+        for n in range(0,len(pending),100):
+            for node in shopify_graphql(store['domain'],store['token'],MEDIA_STATUS_QUERY,{'ids':pending[n:n+100]}).get('nodes') or []:
+                if node: status[node['id']]=node.get('status')
+        ready|={i for i,st in status.items() if st=='READY'}; failed|={i for i,st in status.items() if st=='FAILED'}
+        pending=[i for i in pending if i not in ready and i not in failed]
+        if pending: time.sleep(3)
+    if failed: warnings.append(f'{len(failed)} imágenes no se pudieron procesar en {spec["store"]} y no se asociaron')
+    if pending: warnings.append(f'{len(pending)} imágenes seguían procesándose tras {timeout}s y no se asociaron a sus variantes')
+    entries=[]
+    for sku,idx in spec['variant_media'].items():
+        variant_id=by_sku.get(sku.strip().casefold())
+        ids=[media_ids[i] for i in idx if media_ids[i] in ready]
+        if not variant_id: warnings.append(f'Variante {sku} no encontrada tras crear el producto: sin fotos asociadas'); continue
+        if ids: entries.append({'variantId':variant_id,'mediaIds':ids})
+    linked=0
+    for n in range(0,len(entries),25):
+        chunk=entries[n:n+25]
+        try:
+            _shopify_mutation(store,APPEND_VARIANT_MEDIA_MUTATION,{'productId':gid,'variantMedia':chunk},'productVariantAppendMedia'); linked+=len(chunk)
+        except HTTPException as exc: warnings.append(f'Asociación de fotos a variantes (lote {n//25+1}): {exc.detail}')
+    out={'variant_media_linked':linked}
+    galleries=[]
+    for sku,g in gallery.items():
+        variant_id=by_sku.get(sku.strip().casefold())
+        ids=[media_ids[i] for i in g['idx'] if media_ids[i] in ready]
+        if not variant_id: warnings.append(f'Galería de {sku}: variante no encontrada en el destino'); continue
+        if len(ids)!=len(g['idx']): warnings.append(f'Galería de {sku}: {len(g["idx"])-len(ids)} fotos no estaban listas y se omitieron')
+        if not ids and not g['videos']: continue
+        entry={'variantId':variant_id,'mediaIds':ids,'videos':[{**v,'position':min(int(v['position']),len(ids))} for v in g['videos']]}
+        galleries.append(entry)
+    if galleries:
+        try:
+            result=gallery_app_call('POST',body={'shop':store['domain'],'productId':gid,'galleries':galleries})
+            bad=[r for r in result.get('results',[]) if not r.get('ok')]
+            out['variant_gallery_saved']=len(galleries)-len(bad)
+            warnings+=[f"Galería de {r['variantId']}: {'; '.join(e.get('message','error') for e in r.get('userErrors',[]))}" for r in bad]
+        except HTTPException as exc:
+            warnings.append(f'Galerías de variante no escritas en {spec["store"]}: {exc.detail}')
+    if warnings: out['variant_media_warnings']=warnings
+    return out
 
 def create_product_in_shopify(spec):
     """Crea el producto ARCHIVADO en la tienda. Devuelve datos para guardar en el item."""
@@ -2006,6 +2114,9 @@ def create_product_in_shopify(spec):
         except HTTPException: rolled=f'REVISA Y BORRA a mano el producto incompleto {gid}'
         raise HTTPException(502,f'Falló la creación de variantes ({exc.detail}); {rolled}')
     extra={'created_gid':gid}
+    if spec.get('variant_media') or spec.get('variant_gallery'):
+        try: extra.update(associate_variant_media(store,gid,spec))
+        except Exception as exc: extra['variant_media_warnings']=['No se pudieron asociar las fotos a las variantes: '+str(exc.detail if isinstance(exc,HTTPException) else exc)[:300]]
     follow=spec.get('followup') or {}
     if follow.get('locales'):
         try:
