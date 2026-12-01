@@ -1,6 +1,6 @@
 from decimal import Decimal
 from typing import Any
-import csv, hashlib, io, json, logging, os, html, re, threading, time, uuid
+import csv, hashlib, io, json, logging, os, html, re, shutil, threading, time, uuid
 import urllib.request, urllib.error
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import urlencode
@@ -32,9 +32,12 @@ async def lifespan(app):
         # A product that was being prepared when the service stopped goes back to the queue.
         c.execute("UPDATE translation_campaign_items SET state='PENDING',started_at=NULL WHERE state='RUNNING'")
         c.execute("UPDATE stock_schedules SET state='PENDING' WHERE state='RUNNING'")
+        # Una comprobación interrumpida se repite sin riesgo; una publicación a medias no se relanza sola: puede haber cambios ya hechos en Shopify.
+        c.execute("UPDATE gallery_jobs SET state=CASE WHEN mode='check' THEN 'PENDING' ELSE 'ERROR' END,error=CASE WHEN mode='check' THEN NULL ELSE 'Interrumpido por un reinicio del servicio: revisa en Shopify qué productos se llegaron a actualizar y vuelve a lanzarlo' END,progress='',updated_at=now() WHERE state='RUNNING'")
         c.execute("UPDATE translation_batches SET state='READY_WITH_ERRORS',error='Interrumpido por un reinicio del servicio',updated_at=now() WHERE state='PREPARING'")
     threading.Thread(target=_campaign_runner,name='campaign-runner',daemon=True).start()
     threading.Thread(target=_stock_runner,name='stock-runner',daemon=True).start()
+    threading.Thread(target=_gallery_runner,name='gallery-runner',daemon=True).start()
     yield
 
 app=FastAPI(title='Newgarden Content Hub',version='0.1.0',lifespan=lifespan,docs_url=None,redoc_url=None)
@@ -342,7 +345,7 @@ def shell(title, body, active=''):
     icons = {
         'home': '<rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/>',
         'products': '<path d="m12 3 9 5v8l-9 5-9-5V8l9-5Z"/><path d="m3 8 9 5 9-5M12 13v8M7.5 5.5l9 5"/>',
-        'gallery': '<path d="M14 3h7v7M21 3l-9 9M10 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-5"/>',
+        'gallery': '<rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/>',
         'batch': '<rect x="7" y="7" width="14" height="14" rx="2"/><path d="M17 7V3H3v14h4M11 12h6M11 16h6"/>',
         'campaigns': '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
         'review': '<path d="M4 4h16v16H4zM8 9h8M8 13h5"/><path d="m14 17 2 2 4-4"/>',
@@ -355,7 +358,7 @@ def shell(title, body, active=''):
         'admin': '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18M8 4v16"/>',
     }
     items = [('home','/','Resumen'),('admin','/admin','Administración'),('products','/products','Gestión de productos'),
-             ('gallery','http://192.168.1.202:5678/webhook/panel-galeria','Panel de galería'),
+             ('gallery','/gallery','Galería de variantes'),
              ('batch','/products/batch','Traducción en lote'),('campaigns','/translation-campaigns','Campañas'),('review','/translation-batches','Revisión de lotes'),('stock','/stock','Control de stock'),('tags','/tags','Etiquetado masivo'),('collections','/collections','Traducir colecciones'),('glossary','/glossary','Glosario'),('skulinks','/sku-links','Emparejar SKU'),('stores','/stores','Tiendas'),('apidocs','/api-docs','Documentación API')]
     links = ''.join(f'<a class="nav-link {"active" if key==active else ""}" href="{url}" {"aria-current=page" if key==active else ""}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{icons[key]}</svg>{label}</a>' for key,url,label in items)
     mark = '<span class="dotmark" aria-hidden="true">' + '<i></i>' * 9 + '</span>'
@@ -2150,6 +2153,10 @@ def staged_upload(store,source_url,resource='MODEL_3D'):
         data=urllib.request.urlopen(urllib.request.Request(source_url,headers={'User-Agent':'newgarden-content-hub'}),timeout=60).read()
     except (urllib.error.URLError,TimeoutError) as exc: raise HTTPException(502,f'No se pudo descargar {filename}: {exc}')
     if len(data)>100*1024*1024: raise HTTPException(413,f'{filename} supera 100 MB')
+    return staged_upload_bytes(store,filename,mime,data,resource)
+
+def staged_upload_bytes(store,filename,mime,data,resource='MODEL_3D'):
+    """Sube unos bytes a Shopify (subida en dos pasos) y devuelve la `resourceUrl` para usarla como origen de un archivo o medio."""
     target=(_shopify_mutation(store,STAGED_UPLOAD_MUTATION,{'input':[{'filename':filename,'mimeType':mime,'resource':resource,'httpMethod':'POST','fileSize':str(len(data))}]},'stagedUploadsCreate').get('stagedTargets') or [None])[0]
     if not target: raise HTTPException(502,'Shopify no devolvió destino de subida')
     boundary=uuid.uuid4().hex; body=b''
@@ -5016,3 +5023,369 @@ ADMIN_BODY='<style>'+(ADMIN_ASSETS/'admin.css').read_text(encoding='utf-8')+'</s
 @app.get('/admin',response_class=HTMLResponse)
 def admin_page():
     return shell('Administración',ADMIN_BODY,'admin')
+
+
+# ── Galería de variantes: zip Producto/SKU/fotos → WebP → Shopify (sustituye al flujo de n8n) ─────────────
+# Los metacampos de galería son de la app «galería de variantes» ($app): el hub sube las fotos y la app escribe la minigalería.
+from . import gallery as gal
+from fastapi.concurrency import run_in_threadpool
+
+GALLERY_DIR=os.getenv('GALLERY_DATA_DIR','/data/galeria')
+GALLERY_MAX_ZIP=int(os.getenv('GALLERY_MAX_ZIP_MB','1024'))*1024*1024
+GALLERY_RETENTION_DAYS=int(os.getenv('GALLERY_RETENTION_DAYS','7'))
+GALLERY_MEDIA_WAIT=int(os.getenv('GALLERY_MEDIA_WAIT_SEC','240'))
+GALLERY_TAG='Galería de variantes'
+
+GALLERY_VARIANTS_QUERY='query VariantsBySku($query: String!) { productVariants(first: 250, query: $query) { pageInfo { hasNextPage } nodes { id sku product { id title status variants(first: 250) { pageInfo { hasNextPage } nodes { id sku } } } } } }'
+GALLERY_MEDIA_QUERY='query ProductMedia($id: ID!) { product(id: $id) { media(first: 250) { pageInfo { hasNextPage } nodes { id mediaContentType } } } }'
+GALLERY_ADD_MEDIA='mutation AddMedia($product: ProductUpdateInput!, $media: [CreateMediaInput!]) { productUpdate(product: $product, media: $media) { product { id } userErrors { field message } } }'
+GALLERY_DELETE_FILES='mutation DeleteFiles($fileIds: [ID!]!) { fileDelete(fileIds: $fileIds) { deletedFileIds userErrors { field message } } }'
+GALLERY_REORDER_MEDIA='mutation ReorderMedia($id: ID!, $moves: [MoveInput!]!) { productReorderMedia(id: $id, moves: $moves) { job { id } userErrors { field message } } }'
+
+def _norm_sku(value):
+    return str(value or '').strip().upper()
+
+def gallery_resolve(store,product):
+    """Decide qué productos de Shopify se actualizan con las carpetas de SKU de un producto del zip (reglas del flujo de n8n):
+    · cada carpeta se casa por su nombre completo o, si no existe, por lo anterior al primer «_» (SKU_color);
+    · se omiten los productos archivados; los SKU compartidos actualizan todos los productos activos que los tengan;
+    · si falta algún SKU (pero hay otros) es un error; si no hay ninguno en la tienda, se omite sin error;
+    · un producto con variantes sin carpeta no se toca (se perderían sus fotos)."""
+    folders=product['variants']
+    candidates=list(dict.fromkeys(c for f in folders for c in f['candidates']))
+    nodes=[]
+    for i in range(0,len(candidates),50):
+        terms=' OR '.join('sku:"'+c.replace('\\','\\\\').replace('"','\\"')+'"' for c in candidates[i:i+50])
+        found=graphql_with_retry(shopify_graphql_payload,store['domain'],store['token'],GALLERY_VARIANTS_QUERY,{'query':terms}).get('productVariants') or {}
+        if (found.get('pageInfo') or {}).get('hasNextPage'): raise HTTPException(409,'Demasiadas variantes coinciden con esos SKU (más de 250)')
+        nodes+=found.get('nodes') or []
+    live=[v for v in nodes if (v.get('product') or {}).get('status')!='ARCHIVED']
+    archived=sorted({v['product']['title'] for v in nodes if (v.get('product') or {}).get('status')=='ARCHIVED'})
+    present={_norm_sku(v['sku']) for v in live if v.get('sku')}
+    resolved={}
+    for f in folders:
+        sku=next((c for c in f['candidates'] if c in present),None)
+        if sku: resolved[f['folder']]=sku
+    missing=[f['folder'] for f in folders if f['folder'] not in resolved]
+    if len(missing)==len(folders):
+        return {'status':'NOT_FOUND','message':'Ningún SKU del producto existe como variante activa en esta tienda'+(f' (archivados omitidos: {", ".join(archived)})' if archived else '')}
+    if missing: raise HTTPException(409,'SKU sin variante activa en esta tienda: '+' | '.join(missing)+(f' (productos archivados omitidos: {", ".join(archived)})' if archived else ''))
+    by_sku={}
+    for folder,sku in resolved.items(): by_sku.setdefault(sku,[]).append(folder)
+    clash=[f'{sku}: {" | ".join(fs)}' for sku,fs in by_sku.items() if len(fs)>1]
+    if clash: raise HTTPException(409,'Varias carpetas resuelven al mismo SKU: '+'; '.join(clash))
+    wanted=set(resolved.values())
+    groups={}
+    for v in live:
+        key=_norm_sku(v.get('sku'))
+        if key in wanted:
+            group=groups.setdefault(v['product']['id'],{'product':v['product'],'by_sku':{}})
+            group['by_sku'].setdefault(key,[]).append(v)
+    targets,skipped=[],[]
+    for group in groups.values():
+        p=group['product']
+        dup=[s for s,items in group['by_sku'].items() if len(items)>1]
+        if dup: raise HTTPException(409,f'SKU repetido dentro de «{p["title"]}»: '+' | '.join(dup))
+        if (p['variants'].get('pageInfo') or {}).get('hasNextPage'): skipped.append({'title':p['title'],'reason':'supera 250 variantes'}); continue
+        uncovered=[v for v in p['variants']['nodes'] if _norm_sku(v.get('sku')) not in wanted]
+        if uncovered:
+            skipped.append({'title':p['title'],'reason':f'{len(uncovered)} variantes sin carpeta ({" | ".join(v.get("sku") or v["id"] for v in uncovered[:5])}); no se procesa para no perder sus fotos'}); continue
+        matched=[{'folder':f['folder'],'sku':resolved[f['folder']],'variant_id':group['by_sku'][resolved[f['folder']]][0]['id'],'files':f['files']} for f in folders if resolved[f['folder']] in group['by_sku']]
+        targets.append({'product_id':p['id'],'title':p['title'],'status':p['status'],'matched':matched})
+    if not targets: raise HTTPException(409,'Ningún producto es procesable: '+' / '.join(f'«{s["title"]}»: {s["reason"]}' for s in skipped))
+    return {'status':'OK','targets':targets,'skipped':skipped,'archived':archived}
+
+def gallery_media(store,gid):
+    media=(shopify_graphql(store['domain'],store['token'],GALLERY_MEDIA_QUERY,{'id':gid}).get('product') or {}).get('media') or {}
+    if (media.get('pageInfo') or {}).get('hasNextPage'): raise HTTPException(409,'El producto tiene más de 250 medios: no se reemplaza automáticamente')
+    return media.get('nodes') or []
+
+def gallery_delete_files(store,ids):
+    for n in range(0,len(ids),50): _shopify_mutation(store,GALLERY_DELETE_FILES,{'fileIds':ids[n:n+50]},'fileDelete')
+
+def gallery_wait_ready(store,ids,timeout):
+    ready,failed,pending=set(),set(),list(ids); deadline=time.time()+timeout
+    while pending and time.time()<deadline:
+        for n in range(0,len(pending),100):
+            for node in shopify_graphql(store['domain'],store['token'],MEDIA_STATUS_QUERY,{'ids':pending[n:n+100]}).get('nodes') or []:
+                if node and node.get('status')=='READY': ready.add(node['id'])
+                elif node and node.get('status')=='FAILED': failed.add(node['id'])
+        pending=[i for i in pending if i not in ready and i not in failed]
+        if pending: time.sleep(3)
+    return ready,failed,pending
+
+def gallery_publish_target(store,target,converted):
+    """Reemplaza las fotos de un producto: sube las nuevas, espera a que Shopify las procese, retira las antiguas,
+    pone las nuevas delante y pide a la app de galería que escriba la minigalería (y la imagen principal) de cada variante.
+    Si las fotos nuevas no llegan a procesarse, se deshace lo subido y el producto queda como estaba."""
+    gid=target['product_id']; warnings=[]
+    before=gallery_media(store,gid)
+    before_ids={m['id'] for m in before}
+    old_images=[m['id'] for m in before if m['mediaContentType']=='IMAGE']
+    plan=[(m['folder'],name,data) for m in target['matched'] for name,data in converted[m['folder']]]
+    sources=[staged_upload_bytes(store,f'{folder}__{name}','image/webp',data,'IMAGE') for folder,name,data in plan]
+    _shopify_mutation(store,GALLERY_ADD_MEDIA,{'product':{'id':gid},'media':[{'originalSource':u,'mediaContentType':'IMAGE'} for u in sources]},'productUpdate')
+    new=[m['id'] for m in gallery_media(store,gid) if m['id'] not in before_ids]
+    try:
+        if len(new)!=len(plan): raise HTTPException(502,f'Shopify registró {len(new)} imágenes de las {len(plan)} enviadas')
+        ready,failed,pending=gallery_wait_ready(store,new,GALLERY_MEDIA_WAIT)
+        if failed or pending: raise HTTPException(502,f'{len(failed)} imágenes fallaron y {len(pending)} seguían procesándose tras {GALLERY_MEDIA_WAIT}s; se deshizo la subida y el producto no ha cambiado')
+    except Exception:
+        try: gallery_delete_files(store,new)
+        except Exception: logging.getLogger('hub.gallery').exception('No se pudo deshacer la subida de %s',gid)
+        raise
+    if old_images:
+        try: gallery_delete_files(store,old_images)
+        except HTTPException as exc: warnings.append(f'No se pudieron retirar {len(old_images)} imágenes antiguas: {exc.detail}')
+    try:
+        for n in range(0,len(new),250):
+            _shopify_mutation(store,GALLERY_REORDER_MEDIA,{'id':gid,'moves':[{'id':m,'newPosition':str(n+i)} for i,m in enumerate(new[n:n+250])]},'productReorderMedia')
+    except HTTPException as exc: warnings.append(f'No se pudo poner la primera foto como principal: {exc.detail}')
+    galleries=[]; pos=0
+    for m in target['matched']:
+        count=len(converted[m['folder']]); galleries.append({'variantId':m['variant_id'],'mediaIds':new[pos:pos+count]}); pos+=count
+    out={'new_images':len(new),'old_removed':len(old_images),'warnings':warnings,'status':'COMPLETED'}
+    try:
+        result=gallery_app_call('POST',body={'shop':gallery_shop_domain(store),'productId':gid,'galleries':galleries},store_code=store['code'])
+        for r in result.get('results',[]):
+            if not r.get('ok'): out['status']='ERROR'; out['error']=(out.get('error','')+f" Galería de {r['variantId']}: "+'; '.join(e.get('message','error') for e in r.get('userErrors',[]))).strip()
+            elif str(r.get('nativeImage','')).startswith('ERROR'): warnings.append(f"Imagen principal de {r['variantId']}: {r['nativeImage']}")
+        if out['status']=='ERROR': out['error']='Las fotos ya están en Shopify, pero la app no pudo escribir estas minigalerías: '+out['error']
+    except HTTPException as exc:
+        out['status']='ERROR'; out['error']=f'Las fotos ya están en Shopify, pero la app de galería falló: {exc.detail}'
+    if out['status']=='COMPLETED' and warnings: out['status']='COMPLETED_WITH_WARNINGS'
+    return out
+
+def gallery_converted(root,product,cache):
+    """Convierte a WebP, una sola vez por producto, las fotos de todas sus carpetas de SKU (en el orden de la política)."""
+    if product['name'] not in cache:
+        def webp(path):
+            data,name=gal.to_webp(path)
+            return name,data
+        cache[product['name']]={v['folder']:[webp(os.path.join(root,product['name'],v['folder'],f)) for f in v['files']] for v in product['variants']}
+    return cache[product['name']]
+
+def gallery_process(store,product,mode,root,cache):
+    row={'product':product['name'],'store':store['code'],'status':'OK','targets':[],'warnings':[],'error':None}
+    try:
+        plan=gallery_resolve(store,product)
+        if plan['status']=='NOT_FOUND':
+            row['status']='NOT_FOUND'; row['warnings'].append(plan['message']); return row
+        row['warnings']+=[f'Producto omitido «{s["title"]}»: {s["reason"]}' for s in plan['skipped']]
+        if plan['archived']: row['warnings'].append('Productos archivados omitidos: '+' | '.join(plan['archived']))
+        for t in plan['targets']:
+            item={'title':t['title'],'product_id':t['product_id'],'variants':len(t['matched']),'new_images':sum(len(m['files']) for m in t['matched'])}
+            try:
+                if mode=='check':
+                    item['old_images']=sum(1 for m in gallery_media(store,t['product_id']) if m['mediaContentType']=='IMAGE'); item['status']='CHECKED'
+                else:
+                    item.update(gallery_publish_target(store,t,gallery_converted(root,product,cache)))
+            except HTTPException as exc: item['status']='ERROR'; item['error']=str(exc.detail)[:600]
+            except Exception as exc:
+                logging.getLogger('hub.gallery').exception('Galería %s/%s',store['code'],t['product_id'])
+                item['status']='ERROR'; item['error']=f'{type(exc).__name__}: {exc}'[:600]
+            row['targets'].append(item)
+        if any(i['status']=='ERROR' for i in row['targets']): row['status']='ERROR'
+    except HTTPException as exc: row['status']='ERROR'; row['error']=str(exc.detail)[:600]
+    except Exception as exc:
+        logging.getLogger('hub.gallery').exception('Galería %s/%s',store['code'],product['name'])
+        row['status']='ERROR'; row['error']=f'{type(exc).__name__}: {exc}'[:600]
+    return row
+
+def _gallery_cancelled(job_id):
+    with pool.connection() as c:
+        return bool(c.execute('SELECT cancel_requested FROM gallery_jobs WHERE id=%s',(job_id,)).fetchone()[0])
+
+def _gallery_step():
+    """Procesa un trabajo pendiente (un zip con varios productos). False si no hay nada que hacer."""
+    with pool.connection() as c:
+        row=c.execute("UPDATE gallery_jobs SET state='RUNNING',started_at=now(),updated_at=now() WHERE id=(SELECT id FROM gallery_jobs WHERE state='PENDING' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,mode,stores,work_dir").fetchone()
+    if not row: return False
+    job_id,mode,codes,root=row
+    results,warnings,error=[],[],None
+    def save(progress):
+        with pool.connection() as c:
+            c.execute('UPDATE gallery_jobs SET results=%s,warnings=%s,progress=%s,updated_at=now() WHERE id=%s',(Jsonb(results),Jsonb(warnings),progress,job_id))
+    try:
+        stores=[]
+        for code in codes:
+            st=shopify_store_by_code(code)
+            if st and st['domain'] and st['token']: stores.append(st)
+            else: warnings.append(f'Tienda {code}: sin dominio o token, omitida')
+        if not stores: raise RuntimeError('Ninguna de las tiendas elegidas tiene dominio y token')
+        products,_=gal.scan(root)
+        cache={}; cancelled=False
+        for index,product in enumerate(products,1):
+            if _gallery_cancelled(job_id): cancelled=True; break
+            save(f'Producto {index} de {len(products)}: {product["name"]}')
+            problems=list(product['errors'])
+            if not problems: problems=gal.validate_images(root,product)
+            if problems:
+                results.append({'product':product['name'],'store':None,'status':'ERROR','targets':[],'warnings':[],'error':' · '.join(problems)[:1500]}); continue
+            rows=[]
+            for store in stores:
+                rows.append(gallery_process(store,product,mode,root,cache)); results.append(rows[-1]); save(f'Producto {index} de {len(products)}: {product["name"]} ({store["code"]})')
+            if all(r['status']=='NOT_FOUND' for r in rows):
+                results.append({'product':product['name'],'store':None,'status':'ERROR','targets':[],'warnings':[],'error':'Ningún SKU del producto existe en las tiendas elegidas'})
+            cache.pop(product['name'],None)
+        state='CANCELLED' if cancelled else ('DONE_WITH_ERRORS' if any(r['status']=='ERROR' for r in results) else 'DONE')
+    except Exception as exc:
+        logging.getLogger('hub.gallery').exception('Trabajo de galería %s',job_id)
+        state,error='ERROR',f'{type(exc).__name__}: {exc}'[:600]
+    with pool.connection() as c:
+        c.execute("UPDATE gallery_jobs SET state=%s,results=%s,warnings=%s,error=%s,progress='',finished_at=now(),updated_at=now() WHERE id=%s",(state,Jsonb(results),Jsonb(warnings),error,job_id))
+    return True
+
+def _gallery_cleanup():
+    """Borra del disco los zips ya procesados que superan la retención."""
+    with pool.connection() as c:
+        rows=c.execute("UPDATE gallery_jobs SET work_dir='' WHERE work_dir<>'' AND state NOT IN ('PENDING','RUNNING') AND created_at<now()-make_interval(days=>%s) RETURNING work_dir",(GALLERY_RETENTION_DAYS,)).fetchall()
+    base=os.path.realpath(GALLERY_DIR)
+    for (path,) in rows:
+        folder=os.path.realpath(os.path.dirname(path))
+        if os.path.dirname(folder)==base: gal.remove_tree(folder)
+
+def _gallery_runner():
+    last_cleanup=0
+    while True:
+        try:
+            if time.time()-last_cleanup>3600: _gallery_cleanup(); last_cleanup=time.time()
+            busy=_gallery_step()
+        except Exception:
+            logging.getLogger('hub.gallery').exception('Error en el ejecutor de galerías'); busy=False
+        if not busy: time.sleep(3)
+
+def gallery_job_payload(row):
+    keys=['id','mode','state','stores','filename','size_bytes','products','results','warnings','progress','error','created_at','started_at','finished_at','source_job_id','work_dir']
+    job=dict(zip(keys,row))
+    job['has_content']=bool(job.pop('work_dir'))
+    for k in ('created_at','started_at','finished_at'): job[k]=job[k].isoformat() if job[k] else None
+    return job
+
+GALLERY_COLUMNS='id,mode,state,stores,filename,size_bytes,products,results,warnings,progress,error,created_at,started_at,finished_at,source_job_id,work_dir'
+
+def _gallery_pick_stores(codes):
+    available={s['code'] for s in shopify_stores() if s['domain'] and s['token']}
+    chosen=codes or sorted(available)
+    unknown=[c for c in chosen if c not in available]
+    if unknown: raise HTTPException(400,'Tiendas sin dominio o token: '+', '.join(unknown))
+    if not chosen: raise HTTPException(400,'No hay tiendas configuradas')
+    return chosen
+
+def _gallery_summary(products):
+    return [{'name':p['name'],'variants':len(p['variants']),'images':sum(len(v['files']) for v in p['variants']),'errors':p['errors'],'warnings':p['warnings']} for p in products]
+
+@app.post('/api/gallery/jobs',tags=[GALLERY_TAG],summary='Subir un zip de galerías (comprobar o publicar)',
+  responses={400:{'description':'Zip no válido o tiendas desconocidas'},413:{'description':'El zip supera el tamaño máximo'}})
+async def gallery_create_job(request:Request,mode:str=Query('check',pattern='^(check|publish)$'),stores:str=Query('',max_length=300),filename:str=Query('galeria.zip',max_length=200),user=Depends(operator)):
+    """Cuerpo = el zip tal cual (application/zip), con una carpeta por producto y dentro una por SKU (`SKU` o `SKU_color`) con sus fotos.
+    `mode=check` no escribe nada en Shopify y muestra qué se actualizaría; `mode=publish` reemplaza las fotos y las minigalerías.
+    `stores`: códigos separados por coma; vacío = todas las tiendas con dominio y token."""
+    if int(request.headers.get('content-length') or 0)>GALLERY_MAX_ZIP: raise HTTPException(413,f'El zip supera {GALLERY_MAX_ZIP//1024**2} MB')
+    codes=await run_in_threadpool(_gallery_pick_stores,list(dict.fromkeys(c.strip().upper() for c in stores.split(',') if c.strip())))
+    base=os.path.join(GALLERY_DIR,uuid.uuid4().hex); os.makedirs(base)
+    zip_path=os.path.join(base,'upload.zip'); content=os.path.join(base,'content'); size=0
+    try:
+        with open(zip_path,'wb') as out:
+            async for chunk in request.stream():
+                size+=len(chunk)
+                if size>GALLERY_MAX_ZIP: raise HTTPException(413,f'El zip supera {GALLERY_MAX_ZIP//1024**2} MB')
+                await run_in_threadpool(out.write,chunk)
+        if not size: raise HTTPException(400,'El archivo está vacío')
+        ignored=await run_in_threadpool(gal.extract_zip,zip_path,content)
+        products,general=await run_in_threadpool(gal.scan,content)
+    except gal.GalleryError as exc:
+        shutil.rmtree(base,ignore_errors=True); raise HTTPException(400,str(exc))
+    except BaseException:
+        shutil.rmtree(base,ignore_errors=True); raise
+    os.remove(zip_path)
+    warnings=general+([f'{len(ignored)} fichero(s) ignorados (no son imágenes PNG/JPG/WebP u ocultos)'] if ignored else [])
+    with pool.connection() as c:
+        row=c.execute(f'INSERT INTO gallery_jobs(mode,stores,filename,size_bytes,work_dir,products,warnings) VALUES(%s,%s,%s,%s,%s,%s,%s) RETURNING {GALLERY_COLUMNS}',
+          (mode,codes,os.path.basename(filename)[:200],size,content,Jsonb(_gallery_summary(products)),Jsonb(warnings))).fetchone()
+    return gallery_job_payload(row)
+
+@app.get('/api/gallery/jobs',tags=[GALLERY_TAG],summary='Listar los últimos trabajos de galería')
+def gallery_list_jobs():
+    with pool.connection() as c:
+        rows=c.execute(f'SELECT {GALLERY_COLUMNS} FROM gallery_jobs ORDER BY id DESC LIMIT 30').fetchall()
+    return [gallery_job_payload(r) for r in rows]
+
+@app.get('/api/gallery/jobs/{job_id}',tags=[GALLERY_TAG],summary='Estado y resultado de un trabajo',responses={404:{'description':'Trabajo no encontrado'}})
+def gallery_get_job(job_id:int):
+    with pool.connection() as c:
+        row=c.execute(f'SELECT {GALLERY_COLUMNS} FROM gallery_jobs WHERE id=%s',(job_id,)).fetchone()
+    if not row: raise HTTPException(404,'Trabajo no encontrado')
+    return gallery_job_payload(row)
+
+@app.post('/api/gallery/jobs/{job_id}/publish',tags=[GALLERY_TAG],summary='Publicar un zip que ya se comprobó',
+  responses={404:{'description':'Trabajo no encontrado'},410:{'description':'El contenido ya se eliminó; hay que volver a subir el zip'}})
+def gallery_publish_job(job_id:int,user=Depends(operator)):
+    with pool.connection() as c:
+        src=c.execute('SELECT work_dir,stores,filename,size_bytes,products,warnings FROM gallery_jobs WHERE id=%s',(job_id,)).fetchone()
+    if not src: raise HTTPException(404,'Trabajo no encontrado')
+    work_dir,codes,filename,size,products,warnings=src
+    if not work_dir or not os.path.isdir(work_dir): raise HTTPException(410,'El contenido de este zip ya se eliminó: vuelve a subirlo')
+    base=os.path.join(GALLERY_DIR,uuid.uuid4().hex); content=os.path.join(base,'content'); os.makedirs(base)
+    try: shutil.copytree(work_dir,content,copy_function=os.link)  # enlaces duros: no duplica el espacio y cada trabajo borra el suyo
+    except OSError: shutil.rmtree(content,ignore_errors=True); shutil.copytree(work_dir,content)
+    with pool.connection() as c:
+        row=c.execute(f"INSERT INTO gallery_jobs(mode,stores,filename,size_bytes,work_dir,products,warnings,source_job_id) VALUES('publish',%s,%s,%s,%s,%s,%s,%s) RETURNING {GALLERY_COLUMNS}",
+          (codes,filename,size,content,Jsonb(products),Jsonb(warnings),job_id)).fetchone()
+    return gallery_job_payload(row)
+
+@app.post('/api/gallery/jobs/{job_id}/cancel',tags=[GALLERY_TAG],summary='Cancelar un trabajo',description='Un trabajo en curso se detiene al terminar el producto que está procesando.',
+  responses={409:{'description':'El trabajo ya terminó'}})
+def gallery_cancel_job(job_id:int,user=Depends(operator)):
+    with pool.connection() as c:
+        row=c.execute("UPDATE gallery_jobs SET cancel_requested=true,state=CASE WHEN state='PENDING' THEN 'CANCELLED' ELSE state END,finished_at=CASE WHEN state='PENDING' THEN now() ELSE finished_at END,updated_at=now() WHERE id=%s AND state IN ('PENDING','RUNNING') RETURNING id",(job_id,)).fetchone()
+    if not row: raise HTTPException(409,'El trabajo no existe o ya terminó')
+    return gallery_get_job(job_id)
+
+GALLERY_BODY='''<main class="wrap"><h1>Galería de variantes</h1>
+<p class="lede">Sube un zip con una carpeta por producto y, dentro, una carpeta por SKU (<code>SKU</code> o <code>SKU_color</code>) con sus fotos. Las fotos pueden llevar un número al final (<code>nombre_1.jpg</code>) para fijar el orden; las que no lo llevan van alfabéticamente antes de la de número más alto. El hub las convierte a WebP, reemplaza las fotos de los productos cuyos SKU encuentre en cada tienda y escribe la minigalería de cada variante.</p>
+<section class="card"><form id="gallery-form"><div class="field"><label for="zip">Archivo zip</label><input id="zip" type="file" accept=".zip,application/zip" required></div>
+<fieldset class="field"><legend>Tiendas</legend><div id="gallery-stores">Cargando tiendas…</div></fieldset>
+<div class="actions" style="display:flex;gap:.5rem;flex-wrap:wrap"><button class="button" type="button" id="btn-check">Comprobar (no escribe nada)</button><button class="button primary" type="button" id="btn-publish">Publicar en Shopify</button></div>
+<p class="muted" id="gallery-status" role="status" aria-live="polite"></p>
+<p class="muted">«Comprobar» valida el zip y muestra qué productos de cada tienda se actualizarían. «Publicar» reemplaza <strong>todas las fotos</strong> de esos productos directamente en Shopify; si las fotos nuevas no llegan a procesarse, no se toca el producto. Un producto con errores no impide procesar el resto.</p></form></section>
+<section class="card"><h2>Trabajos recientes</h2><div class="table-wrap"><table><thead><tr><th>#</th><th>Fecha</th><th>Archivo</th><th>Modo</th><th>Tiendas</th><th>Estado</th><th></th></tr></thead><tbody id="job-rows"><tr><td colspan="7" class="muted">Cargando…</td></tr></tbody></table></div></section>
+<section class="card" id="job-detail" hidden></section></main>
+<script>
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+async function fetchJSON(url,options){const r=await fetch(url,options);let data={};try{data=await r.json()}catch{}if(!r.ok)throw new Error(typeof data.detail==='string'?data.detail:'Error al procesar la solicitud');return data}
+const STATE={PENDING:'En cola',RUNNING:'Procesando',DONE:'Terminado',DONE_WITH_ERRORS:'Terminado con errores',ERROR:'Error',CANCELLED:'Cancelado'};
+const RESULT={OK:'Correcto',CHECKED:'Comprobado',COMPLETED:'Publicado',COMPLETED_WITH_WARNINGS:'Publicado con avisos',NOT_FOUND:'No está en la tienda',ERROR:'Error'};
+const statusBox=document.querySelector('#gallery-status');let selected=null,timer=null;
+async function loadStores(){const data=await fetchJSON('/api/stores');const list=data.filter(s=>s.active&&s.has_token&&s.domain);document.querySelector('#gallery-stores').innerHTML=list.length?list.map(s=>'<label style="display:inline-block;margin-right:1rem"><input type="checkbox" class="store-pick" value="'+esc(s.code)+'" checked style="width:auto"> '+esc(s.code)+'</label>').join(''):'<span class="muted">No hay tiendas con dominio y token.</span>'}
+function pickedStores(){return [...document.querySelectorAll('.store-pick:checked')].map(x=>x.value)}
+function send(mode){const file=document.querySelector('#zip').files[0];const codes=pickedStores();if(!file){statusBox.textContent='Elige un archivo zip.';return}if(!codes.length){statusBox.textContent='Elige al menos una tienda.';return}
+ const xhr=new XMLHttpRequest();xhr.open('POST','/api/gallery/jobs?mode='+mode+'&stores='+encodeURIComponent(codes.join(','))+'&filename='+encodeURIComponent(file.name));xhr.setRequestHeader('Content-Type','application/zip');
+ document.querySelectorAll('#gallery-form button').forEach(b=>b.disabled=true);
+ xhr.upload.onprogress=e=>{if(e.lengthComputable)statusBox.textContent='Subiendo… '+Math.round(e.loaded*100/e.total)+' %'};
+ xhr.onload=()=>{document.querySelectorAll('#gallery-form button').forEach(b=>b.disabled=false);let data={};try{data=JSON.parse(xhr.responseText)}catch{}
+  if(xhr.status>=200&&xhr.status<300){statusBox.textContent='Trabajo #'+data.id+' creado.';selected=data.id;refresh()}else statusBox.textContent=typeof data.detail==='string'?data.detail:'No se pudo subir el zip (HTTP '+xhr.status+')'};
+ xhr.onerror=()=>{document.querySelectorAll('#gallery-form button').forEach(b=>b.disabled=false);statusBox.textContent='Se cortó la conexión al subir el zip.'};
+ statusBox.textContent='Subiendo…';xhr.send(file)}
+document.querySelector('#btn-check').onclick=()=>send('check');document.querySelector('#btn-publish').onclick=()=>send('publish');
+function when(s){return s?new Date(s).toLocaleString('es-ES'):'—'}
+function renderJobs(jobs){const rows=document.querySelector('#job-rows');rows.innerHTML=jobs.length?jobs.map(j=>'<tr><td>'+j.id+'</td><td>'+esc(when(j.created_at))+'</td><td>'+esc(j.filename)+'</td><td>'+(j.mode==='publish'?'Publicar':'Comprobar')+'</td><td>'+esc(j.stores.join(', '))+'</td><td><span class="badge">'+esc(STATE[j.state]||j.state)+'</span>'+(j.progress?'<br><span class="muted">'+esc(j.progress)+'</span>':'')+'</td><td><button class="button" data-job="'+j.id+'">Ver</button></td></tr>').join(''):'<tr><td colspan="7" class="muted">Todavía no hay trabajos.</td></tr>'}
+function targetText(t){return esc(t.title)+' · '+t.variants+' variante(s) · '+t.new_images+' foto(s) nueva(s)'+(t.old_images!=null?' · '+t.old_images+' actual(es)':'')+(t.old_removed!=null?' · '+t.old_removed+' retirada(s)':'')+(t.status==='ERROR'?' — <strong>'+esc(t.error)+'</strong>':'')+((t.warnings||[]).length?'<br><span class="muted">'+t.warnings.map(esc).join('<br>')+'</span>':'')}
+function renderDetail(j){const box=document.querySelector('#job-detail');box.hidden=false;
+ const prods=(j.products||[]).map(p=>'<tr><td>'+esc(p.name)+'</td><td>'+p.variants+'</td><td>'+p.images+'</td><td>'+((p.errors||[]).concat(p.warnings||[]).map(esc).join('<br>')||'—')+'</td></tr>').join('');
+ const res=(j.results||[]).map(r=>'<tr><td>'+esc(r.product)+'</td><td>'+esc(r.store||'—')+'</td><td><span class="badge">'+esc(RESULT[r.status]||r.status)+'</span></td><td>'+((r.targets||[]).map(targetText).join('<br>')||'')+(r.error?'<strong>'+esc(r.error)+'</strong>':'')+((r.warnings||[]).length?'<br><span class="muted">'+r.warnings.map(esc).join('<br>')+'</span>':'')+'</td></tr>').join('');
+ const actions=(j.mode==='check'&&['DONE','DONE_WITH_ERRORS'].includes(j.state)&&j.has_content?'<button class="button primary" id="act-publish">Publicar este zip</button> ':'')+(['PENDING','RUNNING'].includes(j.state)?'<button class="button" id="act-cancel">Cancelar</button>':'');
+ box.innerHTML='<h2>Trabajo #'+j.id+' · '+esc(STATE[j.state]||j.state)+'</h2><p class="muted">'+esc(j.filename)+' · '+(j.mode==='publish'?'Publicar':'Comprobar')+' · '+esc(j.stores.join(', '))+(j.progress?' · '+esc(j.progress):'')+'</p>'+(j.error?'<p><strong>'+esc(j.error)+'</strong></p>':'')+((j.warnings||[]).length?'<p class="muted">'+j.warnings.map(esc).join('<br>')+'</p>':'')+'<div class="actions" style="margin-bottom:.75rem">'+actions+'</div>'
+  +'<h3>Contenido del zip</h3><div class="table-wrap"><table><thead><tr><th>Producto</th><th>SKU</th><th>Fotos</th><th>Avisos</th></tr></thead><tbody>'+prods+'</tbody></table></div>'
+  +'<h3>Resultado por tienda</h3>'+(res?'<div class="table-wrap"><table><thead><tr><th style="white-space:nowrap">Producto</th><th style="white-space:nowrap">Tienda</th><th>Estado</th><th>Detalle</th></tr></thead><tbody>'+res+'</tbody></table></div>':'<p class="muted">Aún sin resultados.</p>');
+ const pub=box.querySelector('#act-publish');if(pub)pub.onclick=async()=>{pub.disabled=true;try{const n=await fetchJSON('/api/gallery/jobs/'+j.id+'/publish',{method:'POST'});selected=n.id;refresh()}catch(e){statusBox.textContent=e.message;pub.disabled=false}};
+ const can=box.querySelector('#act-cancel');if(can)can.onclick=async()=>{can.disabled=true;try{await fetchJSON('/api/gallery/jobs/'+j.id+'/cancel',{method:'POST'});refresh()}catch(e){statusBox.textContent=e.message}}}
+async function refresh(){try{const jobs=await fetchJSON('/api/gallery/jobs');renderJobs(jobs);if(selected){const j=jobs.find(x=>x.id===selected);if(j)renderDetail(j)}
+  clearTimeout(timer);timer=setTimeout(refresh,jobs.some(j=>['PENDING','RUNNING'].includes(j.state))?3000:15000)}catch(e){statusBox.textContent=e.message;timer=setTimeout(refresh,15000)}}
+document.querySelector('#job-rows').onclick=e=>{const b=e.target.closest('[data-job]');if(b){selected=Number(b.dataset.job);refresh()}};
+loadStores().catch(e=>{document.querySelector('#gallery-stores').textContent=e.message});refresh();
+</script>'''
+
+@app.get('/gallery',response_class=HTMLResponse,tags=['Pantallas web'],summary='Galería de variantes')
+def gallery_page():
+    return shell('Galería de variantes',GALLERY_BODY,'gallery')

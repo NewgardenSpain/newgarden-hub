@@ -22,6 +22,8 @@ services:
         required: false
     environment:
       DATABASE_URL: postgresql://contenthub:${POSTGRES_PASSWORD}@db:5432/contenthub
+    volumes:
+      - contenthub_gallery:/data/galeria
     ports:
       - "${HUB_BIND:-127.0.0.1}:${HUB_PORT:-8787}:8080"
     depends_on:
@@ -71,3 +73,4 @@ networks:
     driver: bridge
 volumes:
   contenthub_pgdata:
+  contenthub_gallery:

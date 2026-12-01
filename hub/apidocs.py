@@ -19,6 +19,7 @@ GROUPS = [
     ('Lotes de traducción', 'Preparar, revisar, aprobar y aplicar traducciones por lotes.', ('/api/translation-batches',)),
     ('Campañas de traducción', 'Traducciones programadas sobre muchos SKU, con reintentos.', ('/api/translation-campaigns',)),
     ('Cola de trabajos y productos', 'Cola de traducción, control del proceso y ficha de producto.', ('/api/jobs', '/api/process', '/api/products')),
+    ('Galería de variantes', 'Subida de un zip Producto/SKU/fotos, conversión a WebP y reemplazo de fotos y minigalerías en Shopify, con comprobación previa opcional.', ('/api/gallery',)),
     ('Control de stock', 'Consulta y ajuste de inventario, con programaciones.', ('/api/stock',)),
     ('Etiquetado masivo', 'Búsqueda de productos y aplicación de etiquetas en bloque.', ('/api/tags',)),
     ('Colecciones', 'Búsqueda y traducción de colecciones.', ('/api/collections',)),
