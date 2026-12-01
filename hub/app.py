@@ -1847,6 +1847,17 @@ GALLERY_APP_URL=os.getenv('GALLERY_APP_URL','https://galeria-de-variantes.vercel
 # Las organizaciones fuera de Europa tienen su propia instancia de la app (una rama y un proyecto de Vercel cada una).
 GALLERY_INSTANCE_URLS={'MX':'https://galeria-de-variantes-mx.vercel.app','UK':'https://galeria-de-variantes-uk.vercel.app','USA':'https://galeria-de-variantes-usa.vercel.app'}
 
+_APP_SHOP_CACHE={}
+def gallery_shop_domain(store):
+    """Dominio *.myshopify.com «interno» de la tienda: es el que usa la app de galería para guardar su sesión
+    (puede diferir del dominio con el que el hub llama a la API, p. ej. UK y USA)."""
+    cached=_APP_SHOP_CACHE.get(store['domain'])
+    if cached: return cached
+    try: domain=shopify_graphql(store['domain'],store['token'],'{ shop { myshopifyDomain } }')['shop']['myshopifyDomain']
+    except (HTTPException,KeyError,TypeError): return store['domain']
+    _APP_SHOP_CACHE[store['domain']]=domain
+    return domain
+
 def gallery_app_call(method,params=None,body=None,store_code=None):
     """Llama a /api/variant-galleries de la app «galería de variantes» (los metacampos $app solo los lee/escribe esa app).
     Todas las instancias comparten la clave GALLERY_API_KEY (verificado en MX/UK/USA); GALLERY_API_KEY_<TIENDA> y GALLERY_APP_URL_<TIENDA> permiten sobreescribirlas."""
@@ -2007,7 +2018,7 @@ def build_product_creation(store_code,source_gid,locale,source_locale,allowed_sk
         media.append({'originalSource':url,'alt':tr(m.get('alt') or '','image_alt'),'mediaContentType':'IMAGE'})
     variant_gallery={}
     try:
-        gallery_rows=gallery_app_call('GET',{'shop':source_store['domain'],'productId':source_gid},store_code='ES').get('variants') or []
+        gallery_rows=gallery_app_call('GET',{'shop':gallery_shop_domain(source_store),'productId':source_gid},store_code='ES').get('variants') or []
         chosen_skus={(v.get('sku') or '').strip().casefold() for v in chosen}
         for g in gallery_rows:
             sku=(g.get('sku') or '').strip()
@@ -2088,7 +2099,7 @@ def associate_variant_media(store,gid,spec,timeout=180):
         galleries.append(entry)
     if galleries:
         try:
-            result=gallery_app_call('POST',body={'shop':store['domain'],'productId':gid,'galleries':galleries},store_code=spec['store'])
+            result=gallery_app_call('POST',body={'shop':gallery_shop_domain(store),'productId':gid,'galleries':galleries},store_code=spec['store'])
             bad=[r for r in result.get('results',[]) if not r.get('ok')]
             out['variant_gallery_saved']=len(galleries)-len(bad)
             warnings+=[f"Galería de {r['variantId']}: {'; '.join(e.get('message','error') for e in r.get('userErrors',[]))}" for r in bad]
