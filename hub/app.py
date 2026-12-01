@@ -1834,6 +1834,11 @@ CREATE_TRANSLATE_TYPES={'single_line_text_field','multi_line_text_field','rich_t
 CREATE_COPY_TYPES={'number_integer','number_decimal','boolean','date','date_time','dimension','weight','volume','rating','color','url','json','money','link'}
 TARGET_DEFINITIONS_QUERY='query TargetDefinitions($ownerType: MetafieldOwnerType!) { metafieldDefinitions(ownerType: $ownerType, first: 250) { nodes { namespace key name type { name } validations { name value } } pageInfo { hasNextPage } } }'
 SOURCE_COMMERCIAL_QUERY='query SourceCommercial($id: ID!, $after: String) { product(id: $id) { options { name position values } variants(first: 100, after: $after) { nodes { id sku price compareAtPrice media(first: 50) { nodes { id } } } pageInfo { hasNextPage endCursor } } } }'
+FILE_TYPES={'file_reference','list.file_reference'}
+SOURCE_FILES_QUERY='query SourceFiles($ids: [ID!]!) { nodes(ids: $ids) { __typename ... on MediaImage { id alt image { url } } ... on Model3d { id alt sources { url format } } ... on GenericFile { id alt url } } }'
+FILE_CREATE_MUTATION='mutation CopyFiles($files: [FileCreateInput!]!) { fileCreate(files: $files) { files { id fileStatus } userErrors { field message } } }'
+FILE_STATUS_QUERY='query FileStatus($ids: [ID!]!) { nodes(ids: $ids) { ... on File { id fileStatus } } }'
+METAFIELDS_SET_MUTATION='mutation SetFileMetafields($metafields: [MetafieldsSetInput!]!) { metafieldsSet(metafields: $metafields) { metafields { id } userErrors { field message } } }'
 SOURCE_MEDIA_QUERY='query SourceMedia($id: ID!, $after: String) { product(id: $id) { media(first: 100, after: $after) { nodes { id mediaContentType alt ... on MediaImage { image { url } } ... on ExternalVideo { originUrl } } pageInfo { hasNextPage endCursor } } } }'
 CREATED_MEDIA_QUERY='query CreatedMedia($id: ID!) { product(id: $id) { media(first: 250) { nodes { id } } variants(first: 250) { nodes { id sku } pageInfo { hasNextPage } } } }'
 MEDIA_STATUS_QUERY='query MediaStatus($ids: [ID!]!) { nodes(ids: $ids) { ... on MediaImage { id status } } }'
@@ -1952,7 +1957,8 @@ def build_product_creation(store_code,source_gid,locale,source_locale,allowed_sk
             cache[cache_key]=translate_cell(CellTranslateRequest(source_text=text,source_locale=source_locale,target_store=store_code,target_locale=locale,field_key=key,metafield_type=mf_type,html=html),'local')['translation']
         return cache[cache_key]
     definitions=metafield_definitions(store_code)
-    def convert_metafields(nodes,owner='PRODUCT'):
+    file_jobs=[]
+    def convert_metafields(nodes,owner='PRODUCT',sku=None):
         out=[]
         for mf in nodes:
             ns,key,kind,value=mf.get('namespace') or '',mf.get('key') or '',mf.get('type') or '',mf.get('value')
@@ -1961,6 +1967,11 @@ def build_product_creation(store_code,source_gid,locale,source_locale,allowed_sk
             definition=definitions.get((owner,ns,key))
             if definition and definition['type']!=kind:
                 warnings.append(f'Metacampo {ident} no copiado: en {store_code} está definido como {definition["type"]} y en ES como {kind}'); continue
+            if kind in FILE_TYPES:
+                # Los archivos son de cada tienda: se vuelven a subir al destino tras crear el producto (ver copy_file_metafields).
+                try: ids=json.loads(value) if kind.startswith('list.') else [value]
+                except ValueError: warnings.append(f'Metacampo {ident} no copiado: valor de archivo ilegible'); continue
+                file_jobs.append({'owner':owner,'sku':sku,'namespace':ns,'key':key,'type':kind,'source_ids':ids}); continue
             choices=definition['choices'] if definition else None
             try:
                 if choices:
@@ -2006,7 +2017,7 @@ def build_product_creation(store_code,source_gid,locale,source_locale,allowed_sk
     variants=[]
     for v in chosen:
         price=commercial.get(v['id'],{})
-        item={'price':price.get('price'),'compareAtPrice':price.get('compareAtPrice'),'barcode':v.get('barcode') or None,'inventoryItem':{'sku':v.get('sku')} if v.get('sku') else None,'metafields':convert_metafields(v.get('metafields',{}).get('nodes',[]),'PRODUCTVARIANT') or None}
+        item={'price':price.get('price'),'compareAtPrice':price.get('compareAtPrice'),'barcode':v.get('barcode') or None,'inventoryItem':{'sku':v.get('sku')} if v.get('sku') else None,'metafields':convert_metafields(v.get('metafields',{}).get('nodes',[]),'PRODUCTVARIANT',v.get('sku')) or None}
         if not default_variant: item['optionValues']=[{'optionName':tr(sel['name'],'option_name'),'name':tr(sel['value'],'option_value')} for sel in v.get('selectedOptions',[])]
         variants.append({k:val for k,val in item.items() if val is not None})
     # Todas las imágenes del producto (en su orden) y, por SKU, las posiciones de las que tiene asociadas cada variante.
@@ -2036,8 +2047,24 @@ def build_product_creation(store_code,source_gid,locale,source_locale,allowed_sk
     for v in chosen:
         idx=[media_index[m['id']] for m in (commercial.get(v['id'],{}).get('media') or {}).get('nodes',[]) if m['id'] in media_index]
         if idx and v.get('sku'): variant_media[v['sku']]=idx
+    file_metafields=[]
+    all_ids=list(dict.fromkeys(i for j in file_jobs for i in j['source_ids']))
+    sources={}
+    for n in range(0,len(all_ids),50):
+        for node in shopify_graphql(source_store['domain'],source_store['token'],SOURCE_FILES_QUERY,{'ids':all_ids[n:n+50]}).get('nodes') or []:
+            if not node: continue
+            if node['__typename']=='MediaImage' and (node.get('image') or {}).get('url'): sources[node['id']]={'url':node['image']['url'],'contentType':'IMAGE','alt':node.get('alt') or ''}
+            elif node['__typename']=='Model3d' and node.get('sources'):
+                best=next((x for x in node['sources'] if x.get('format')=='glb'),node['sources'][0])
+                sources[node['id']]={'url':best['url'],'contentType':'MODEL_3D','alt':node.get('alt') or ''}
+            elif node['__typename']=='GenericFile' and node.get('url'): sources[node['id']]={'url':node['url'],'contentType':'GENERIC_FILE','alt':node.get('alt') or ''}
+    for j in file_jobs:
+        if j['owner']=='PRODUCTVARIANT' and (j['sku'] or '').strip().casefold() not in {(v.get('sku') or '').strip().casefold() for v in chosen}: continue
+        missing=[i for i in j['source_ids'] if i not in sources]
+        if missing: warnings.append(f"Metacampo {j['namespace']}.{j['key']}: {len(missing)} archivo(s) de ES no copiables (vídeo alojado u otro tipo)"); continue
+        file_metafields.append({**j,'files':[{'source_id':i,**sources[i]} for i in j['source_ids']]})
     return {'kind':'create_product','store':store_code,'locale':locale,'source_product_gid':source_gid,'skus':[v['sku'] for v in chosen if v.get('sku')],
-      'default_variant':default_variant,'product':product,'media':media,'variant_media':variant_media,'variant_gallery':variant_gallery,'variants':variants,'warnings':warnings}
+      'default_variant':default_variant,'product':product,'media':media,'variant_media':variant_media,'variant_gallery':variant_gallery,'file_metafields':file_metafields,'variants':variants,'warnings':warnings}
 
 def creation_summary(spec):
     product=spec['product']
@@ -2112,6 +2139,71 @@ def associate_variant_media(store,gid,spec,timeout=180):
     if warnings: out['variant_media_warnings']=warnings
     return out
 
+STAGED_UPLOAD_MUTATION='mutation StagedUpload($input: [StagedUploadInput!]!) { stagedUploadsCreate(input: $input) { stagedTargets { url resourceUrl parameters { name value } } userErrors { field message } } }'
+MODEL_MIME={'glb':'model/gltf-binary','usdz':'model/vnd.usdz+zip'}
+
+def staged_upload(store,source_url,resource='MODEL_3D'):
+    """Descarga un archivo y lo sube a Shopify con una subida en dos pasos (los modelos 3D no admiten URL externa en fileCreate)."""
+    filename=source_url.split('?')[0].rsplit('/',1)[-1] or 'archivo'
+    mime=MODEL_MIME.get(filename.rsplit('.',1)[-1].lower(),'application/octet-stream')
+    try:
+        data=urllib.request.urlopen(urllib.request.Request(source_url,headers={'User-Agent':'newgarden-content-hub'}),timeout=60).read()
+    except (urllib.error.URLError,TimeoutError) as exc: raise HTTPException(502,f'No se pudo descargar {filename}: {exc}')
+    if len(data)>100*1024*1024: raise HTTPException(413,f'{filename} supera 100 MB')
+    target=(_shopify_mutation(store,STAGED_UPLOAD_MUTATION,{'input':[{'filename':filename,'mimeType':mime,'resource':resource,'httpMethod':'POST','fileSize':str(len(data))}]},'stagedUploadsCreate').get('stagedTargets') or [None])[0]
+    if not target: raise HTTPException(502,'Shopify no devolvió destino de subida')
+    boundary=uuid.uuid4().hex; body=b''
+    for prm in target['parameters']: body+=f'--{boundary}\r\nContent-Disposition: form-data; name="{prm["name"]}"\r\n\r\n{prm["value"]}\r\n'.encode()
+    body+=f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\nContent-Type: {mime}\r\n\r\n'.encode()+data+f'\r\n--{boundary}--\r\n'.encode()
+    try: urllib.request.urlopen(urllib.request.Request(target['url'],data=body,method='POST',headers={'Content-Type':f'multipart/form-data; boundary={boundary}'}),timeout=120)
+    except urllib.error.HTTPError as exc: raise HTTPException(502,f'Falló la subida de {filename} (HTTP {exc.code})')
+    except (urllib.error.URLError,TimeoutError) as exc: raise HTTPException(502,f'Falló la subida de {filename}: {exc}')
+    return target['resourceUrl']
+
+def copy_file_metafields(store,gid,spec,timeout=150):
+    """Sube a la tienda destino los archivos de los metacampos de tipo archivo (imágenes, modelos 3D…) y los asigna."""
+    jobs=spec.get('file_metafields') or []
+    if not jobs: return {}
+    warnings=[]
+    unique={}
+    for j in jobs:
+        for f in j['files']: unique.setdefault(f['source_id'],f)
+    order=list(unique)
+    sources={}
+    for i in order:
+        f=unique[i]
+        try: sources[i]=staged_upload(store,f['url']) if f['contentType']=='MODEL_3D' else f['url']
+        except HTTPException as exc: warnings.append(f"Archivo {f['url'].split('?')[0].rsplit('/',1)[-1]}: {exc.detail}"); sources[i]=None
+    order=[i for i in order if sources[i]]
+    if not order: return {'file_metafield_warnings':warnings}
+    created=_shopify_mutation(store,FILE_CREATE_MUTATION,{'files':[{'originalSource':sources[i],'contentType':unique[i]['contentType'],'alt':unique[i]['alt'] or None} for i in order]},'fileCreate').get('files') or []
+    if len(created)!=len(order): return {'file_metafield_warnings':[f'fileCreate devolvió {len(created)} archivos de {len(order)}']}
+    new_id={src:c['id'] for src,c in zip(order,created)}
+    ready=set(); failed=set(); pending=list(new_id.values()); deadline=time.time()+timeout
+    while pending and time.time()<deadline:
+        for n in range(0,len(pending),100):
+            for node in shopify_graphql(store['domain'],store['token'],FILE_STATUS_QUERY,{'ids':pending[n:n+100]}).get('nodes') or []:
+                if node and node.get('fileStatus')=='READY': ready.add(node['id'])
+                elif node and node.get('fileStatus')=='FAILED': failed.add(node['id'])
+        pending=[i for i in pending if i not in ready and i not in failed]
+        if pending: time.sleep(3)
+    if failed or pending: warnings.append(f'{len(failed)} archivos fallaron y {len(pending)} seguían procesándose tras {timeout}s: sus metacampos no se asignaron')
+    variants={(v.get('sku') or '').strip().casefold():v['id'] for v in (shopify_graphql(store['domain'],store['token'],CREATED_MEDIA_QUERY,{'id':gid}).get('product') or {}).get('variants',{}).get('nodes',[])}
+    inputs=[]
+    for j in jobs:
+        ids=[new_id[f['source_id']] for f in j['files'] if f['source_id'] in new_id]
+        if any(i not in new_id for i in j['source_ids']) or any(i not in ready for i in ids): warnings.append(f"Metacampo {j['namespace']}.{j['key']}"+(f" ({j['sku']})" if j['sku'] else '')+': archivo no listo, no asignado'); continue
+        owner=gid if j['owner']=='PRODUCT' else variants.get((j['sku'] or '').strip().casefold())
+        if not owner: warnings.append(f"Metacampo {j['namespace']}.{j['key']}: variante {j['sku']} no encontrada"); continue
+        inputs.append({'ownerId':owner,'namespace':j['namespace'],'key':j['key'],'type':j['type'],'value':json.dumps(ids) if j['type'].startswith('list.') else ids[0]})
+    saved=0
+    for n in range(0,len(inputs),25):
+        try: _shopify_mutation(store,METAFIELDS_SET_MUTATION,{'metafields':inputs[n:n+25]},'metafieldsSet'); saved+=len(inputs[n:n+25])
+        except HTTPException as exc: warnings.append(f'Metacampos de archivo (lote {n//25+1}): {exc.detail}')
+    out={'file_metafields_saved':saved}
+    if warnings: out['file_metafield_warnings']=warnings
+    return out
+
 def create_product_in_shopify(spec):
     """Crea el producto ARCHIVADO en la tienda. Devuelve datos para guardar en el item."""
     store=shopify_stores_by_code(spec['store'])
@@ -2137,6 +2229,9 @@ def create_product_in_shopify(spec):
     if spec.get('variant_media') or spec.get('variant_gallery'):
         try: extra.update(associate_variant_media(store,gid,spec))
         except Exception as exc: extra['variant_media_warnings']=['No se pudieron asociar las fotos a las variantes: '+str(exc.detail if isinstance(exc,HTTPException) else exc)[:300]]
+    if spec.get('file_metafields'):
+        try: extra.update(copy_file_metafields(store,gid,spec))
+        except Exception as exc: extra['file_metafield_warnings']=['No se pudieron copiar los archivos de los metacampos: '+str(exc.detail if isinstance(exc,HTTPException) else exc)[:300]]
     follow=spec.get('followup') or {}
     if follow.get('locales'):
         try:
