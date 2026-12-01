@@ -1834,7 +1834,7 @@ CREATE_TRANSLATE_TYPES={'single_line_text_field','multi_line_text_field','rich_t
 CREATE_COPY_TYPES={'number_integer','number_decimal','boolean','date','date_time','dimension','weight','volume','rating','color','url','json','money','link'}
 TARGET_DEFINITIONS_QUERY='query TargetDefinitions($ownerType: MetafieldOwnerType!) { metafieldDefinitions(ownerType: $ownerType, first: 250) { nodes { namespace key name type { name } validations { name value } } pageInfo { hasNextPage } } }'
 SOURCE_COMMERCIAL_QUERY='query SourceCommercial($id: ID!, $after: String) { product(id: $id) { options { name position values } variants(first: 100, after: $after) { nodes { id sku price compareAtPrice media(first: 50) { nodes { id } } } pageInfo { hasNextPage endCursor } } } }'
-SOURCE_MEDIA_QUERY='query SourceMedia($id: ID!, $after: String) { product(id: $id) { media(first: 100, after: $after) { nodes { id mediaContentType alt ... on MediaImage { image { url } } } pageInfo { hasNextPage endCursor } } } }'
+SOURCE_MEDIA_QUERY='query SourceMedia($id: ID!, $after: String) { product(id: $id) { media(first: 100, after: $after) { nodes { id mediaContentType alt ... on MediaImage { image { url } } ... on ExternalVideo { originUrl } } pageInfo { hasNextPage endCursor } } } }'
 CREATED_MEDIA_QUERY='query CreatedMedia($id: ID!) { product(id: $id) { media(first: 250) { nodes { id } } variants(first: 250) { nodes { id sku } pageInfo { hasNextPage } } } }'
 MEDIA_STATUS_QUERY='query MediaStatus($ids: [ID!]!) { nodes(ids: $ids) { ... on MediaImage { id status } } }'
 APPEND_VARIANT_MEDIA_MUTATION='mutation AppendVariantMedia($productId: ID!, $variantMedia: [ProductVariantAppendMediaInput!]!) { productVariantAppendMedia(productId: $productId, variantMedia: $variantMedia) { productVariants { id } userErrors { field message } } }'
@@ -2012,10 +2012,14 @@ def build_product_creation(store_code,source_gid,locale,source_locale,allowed_sk
     # Todas las imágenes del producto (en su orden) y, por SKU, las posiciones de las que tiene asociadas cada variante.
     media=[]; media_index={}
     for m in source_media:
-        url=((m.get('image') or {}).get('url')) if m.get('mediaContentType')=='IMAGE' else None
-        if not url: continue
+        kind=m.get('mediaContentType')
+        # Imágenes y vídeos externos (YouTube/Vimeo, que son solo una URL) se copian en su orden; los vídeos/3D alojados en Shopify no.
+        url=((m.get('image') or {}).get('url')) if kind=='IMAGE' else (m.get('originUrl') if kind=='EXTERNAL_VIDEO' else None)
+        if not url:
+            if kind in ('VIDEO','MODEL_3D'): warnings.append(f'Medio {kind} no copiado: los archivos de vídeo/3D alojados en Shopify son propios de cada tienda')
+            continue
         media_index[m['id']]=len(media)
-        media.append({'originalSource':url,'alt':tr(m.get('alt') or '','image_alt'),'mediaContentType':'IMAGE'})
+        media.append({'originalSource':url,'alt':tr(m.get('alt') or '','image_alt') if kind=='IMAGE' else (m.get('alt') or ''),'mediaContentType':kind})
     variant_gallery={}
     try:
         gallery_rows=gallery_app_call('GET',{'shop':gallery_shop_domain(source_store),'productId':source_gid},store_code='ES').get('variants') or []
@@ -2041,7 +2045,7 @@ def creation_summary(spec):
       f"Proveedor: {product.get('vendor','')} · Tipo: {product.get('productType','')} · Etiquetas: {', '.join(product.get('tags',[]))}",
       f"SEO: {product.get('seo',{}).get('title','')} | {product.get('seo',{}).get('description','')}",
       f"Variantes ({len(spec['variants'])}): "+'; '.join(f"{(v.get('inventoryItem') or {}).get('sku','sin SKU')} · precio {v.get('price')}"+(' · '+'/'.join(o['name'] for o in v.get('optionValues',[])) if v.get('optionValues') else '') for v in spec['variants'][:15])+(' …' if len(spec['variants'])>15 else ''),
-      f"Imágenes: {len(spec['media'])} (foto de {len(spec.get('variant_media',{}))} variantes; galería de {len(spec.get('variant_gallery',{}))}) · Metacampos de producto: {len(product.get('metafields',[]))}",'Precio copiado de ES sin conversión de moneda.']
+      f"Medios: {len(spec['media'])} ({sum(1 for m in spec['media'] if m.get('mediaContentType')=='EXTERNAL_VIDEO')} vídeos externos; foto de {len(spec.get('variant_media',{}))} variantes; galería de {len(spec.get('variant_gallery',{}))}) · Metacampos de producto: {len(product.get('metafields',[]))}",'Precio copiado de ES sin conversión de moneda.']
     lines+=['Aviso: '+w for w in spec.get('warnings',[])]
     lines+=['','Descripción:',product.get('descriptionHtml','')]
     return '\n'.join(lines)
