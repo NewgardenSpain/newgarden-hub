@@ -385,3 +385,15 @@ tbody tr:hover td { background: #f7f8f7; }
 .sync-current { color: var(--green); border-color: #a7c8b3; background: #f2f8f4; }
 .sync-outdated, .sync-missing { color: #8a4b00; border-color: #dfc08f; background: #fff9ed; }
 .sync-conflict { color: #9e281f; border-color: #e2aaa5; background: #fff4f2; }
+
+/* Galería de variantes: seguimiento del trabajo */
+.gal-bar { height: 14px; margin: 8px 0 12px; overflow: hidden; background: var(--surface); border: 1px solid var(--line); border-radius: 7px; }
+.gal-bar i { display: block; height: 100%; background: var(--green); }
+.gal-counts { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 0 12px; }
+.gal-count { padding: 6px 12px; color: var(--muted); font-size: 13px; background: var(--paper); border: 1px solid var(--line); border-radius: 4px; }
+.gal-count strong { font: 600 16px var(--mono); }
+.gal-count.ok strong { color: var(--green); }
+.gal-count.warn strong { color: var(--orange); }
+.gal-count.bad { border-color: var(--accent); }
+.gal-count.bad strong { color: var(--accent); }
+.gal-now { padding: 12px 16px; background: var(--paper); border-left: 3px solid var(--ink); }

@@ -1,4 +1,5 @@
 from decimal import Decimal
+from datetime import datetime, timezone
 from typing import Any
 import csv, hashlib, io, json, logging, os, html, re, shutil, threading, time, uuid
 import urllib.request, urllib.error
@@ -33,7 +34,7 @@ async def lifespan(app):
         c.execute("UPDATE translation_campaign_items SET state='PENDING',started_at=NULL WHERE state='RUNNING'")
         c.execute("UPDATE stock_schedules SET state='PENDING' WHERE state='RUNNING'")
         # Una comprobación interrumpida se repite sin riesgo; una publicación a medias no se relanza sola: puede haber cambios ya hechos en Shopify.
-        c.execute("UPDATE gallery_jobs SET state=CASE WHEN mode='check' THEN 'PENDING' ELSE 'ERROR' END,error=CASE WHEN mode='check' THEN NULL ELSE 'Interrumpido por un reinicio del servicio: revisa en Shopify qué productos se llegaron a actualizar y vuelve a lanzarlo' END,progress='',updated_at=now() WHERE state='RUNNING'")
+        c.execute("UPDATE gallery_jobs SET state=CASE WHEN mode='check' THEN 'PENDING' ELSE 'ERROR' END,error=CASE WHEN mode='check' THEN NULL ELSE 'Interrumpido por un reinicio del servicio: usa «Relanzar los pendientes» para terminar lo que faltaba' END,progress='',updated_at=now() WHERE state='RUNNING'")
         c.execute("UPDATE translation_batches SET state='READY_WITH_ERRORS',error='Interrumpido por un reinicio del servicio',updated_at=now() WHERE state='PREPARING'")
     threading.Thread(target=_campaign_runner,name='campaign-runner',daemon=True).start()
     threading.Thread(target=_stock_runner,name='stock-runner',daemon=True).start()
@@ -5103,7 +5104,7 @@ def gallery_media(store,gid):
 def gallery_delete_files(store,ids):
     for n in range(0,len(ids),50): _shopify_mutation(store,GALLERY_DELETE_FILES,{'fileIds':ids[n:n+50]},'fileDelete')
 
-def gallery_wait_ready(store,ids,timeout):
+def gallery_wait_ready(store,ids,timeout,on_poll=None):
     ready,failed,pending=set(),set(),list(ids); deadline=time.time()+timeout
     while pending and time.time()<deadline:
         for n in range(0,len(pending),100):
@@ -5111,10 +5112,45 @@ def gallery_wait_ready(store,ids,timeout):
                 if node and node.get('status')=='READY': ready.add(node['id'])
                 elif node and node.get('status')=='FAILED': failed.add(node['id'])
         pending=[i for i in pending if i not in ready and i not in failed]
+        if on_poll: on_poll(len(ready),len(ids))
         if pending: time.sleep(3)
     return ready,failed,pending
 
-def gallery_publish_target(store,target,converted):
+class GalleryTracker:
+    """Seguimiento en vivo de un trabajo: unidad (producto × tienda), ficha y fase en curso, y segundos gastados en cada fase.
+    Escribir el seguimiento nunca debe interrumpir una publicación a medias, así que sus fallos solo se registran."""
+    # Tramo de la ficha (inicio, fin) que ocupa cada fase en la barra; ajustado a lo que suele tardar cada una.
+    SPAN={'search':(0,0),'convert':(0,.3),'upload':(.3,.75),'wait':(.75,.9),'remove':(.9,.93),'reorder':(.93,.95),'gallery':(.95,1),'count':(0,1),'validate':(0,0)}
+    def __init__(self,job_id,total,carried=0):
+        self.job_id=job_id; self.seconds={}; self.target_seconds={}; self._since=None
+        self.state={'total':total,'done':carried,'carried':carried,'fraction':0,'phase':None}
+    def _close(self):
+        if self._since is None: return
+        spent=time.monotonic()-self._since; key=self.state['phase']
+        for bag in (self.seconds,self.target_seconds): bag[key]=round(bag.get(key,0)+spent,1)
+        self._since=None
+    def unit(self,**info):
+        self._close(); self.state.update(info,title=None,target_index=0,targets_total=0,fraction=0,phase=None,n=None,m=None); self.save()
+    def target(self,index,total,title):
+        self._close(); self.target_seconds={}; self.state.update(target_index=index,targets_total=total,title=title,fraction=(index-1)/total,phase=None,n=None,m=None)
+    def phase(self,key,n=None,m=None):
+        if key!=self.state['phase'] or self._since is None:
+            self._close(); self._since=time.monotonic(); self.state.update(phase=key,phase_since=datetime.now(timezone.utc).isoformat())
+        start,end=self.SPAN.get(key,(0,0)); total=self.state.get('targets_total') or 0
+        if total: self.state['fraction']=round((self.state['target_index']-1+start+(end-start)*((n or 0)/m if m else 0))/total,4)
+        self.state.update(n=n,m=m); self.save()
+    def end_target(self):
+        self._close(); spent,self.target_seconds=self.target_seconds,{}; return spent
+    def advance(self,units=1):
+        self._close(); self.state.update(done=self.state['done']+units,fraction=0,phase=None,n=None,m=None); self.save()
+    def snapshot(self):
+        return dict(self.state,seconds=self.seconds)
+    def save(self):
+        try:
+            with pool.connection() as c: c.execute('UPDATE gallery_jobs SET activity=%s,updated_at=now() WHERE id=%s',(Jsonb(self.snapshot()),self.job_id))
+        except Exception: logging.getLogger('hub.gallery').exception('No se pudo guardar el seguimiento del trabajo %s',self.job_id)
+
+def gallery_publish_target(store,target,converted,track):
     """Reemplaza las fotos de un producto: sube las nuevas, espera a que Shopify las procese, retira las antiguas,
     pone las nuevas delante y pide a la app de galería que escriba la minigalería (y la imagen principal) de cada variante.
     Si las fotos nuevas no llegan a procesarse, se deshace lo subido y el producto queda como estaba."""
@@ -5123,20 +5159,26 @@ def gallery_publish_target(store,target,converted):
     before_ids={m['id'] for m in before}
     old_images=[m['id'] for m in before if m['mediaContentType']=='IMAGE']
     plan=[(m['folder'],name,data) for m in target['matched'] for name,data in converted[m['folder']]]
-    sources=[staged_upload_bytes(store,f'{folder}__{name}','image/webp',data,'IMAGE') for folder,name,data in plan]
+    sources=[]
+    for folder,name,data in plan:
+        track.phase('upload',len(sources),len(plan))
+        sources.append(staged_upload_bytes(store,f'{folder}__{name}','image/webp',data,'IMAGE'))
+    track.phase('wait',0,len(plan))
     _shopify_mutation(store,GALLERY_ADD_MEDIA,{'product':{'id':gid},'media':[{'originalSource':u,'mediaContentType':'IMAGE'} for u in sources]},'productUpdate')
     new=[m['id'] for m in gallery_media(store,gid) if m['id'] not in before_ids]
     try:
         if len(new)!=len(plan): raise HTTPException(502,f'Shopify registró {len(new)} imágenes de las {len(plan)} enviadas')
-        ready,failed,pending=gallery_wait_ready(store,new,GALLERY_MEDIA_WAIT)
+        ready,failed,pending=gallery_wait_ready(store,new,GALLERY_MEDIA_WAIT,lambda n,m:track.phase('wait',n,m))
         if failed or pending: raise HTTPException(502,f'{len(failed)} imágenes fallaron y {len(pending)} seguían procesándose tras {GALLERY_MEDIA_WAIT}s; se deshizo la subida y el producto no ha cambiado')
     except Exception:
         try: gallery_delete_files(store,new)
         except Exception: logging.getLogger('hub.gallery').exception('No se pudo deshacer la subida de %s',gid)
         raise
     if old_images:
+        track.phase('remove')
         try: gallery_delete_files(store,old_images)
         except HTTPException as exc: warnings.append(f'No se pudieron retirar {len(old_images)} imágenes antiguas: {exc.detail}')
+    track.phase('reorder')
     try:
         for n in range(0,len(new),250):
             _shopify_mutation(store,GALLERY_REORDER_MEDIA,{'id':gid,'moves':[{'id':m,'newPosition':str(n+i)} for i,m in enumerate(new[n:n+250])]},'productReorderMedia')
@@ -5145,6 +5187,7 @@ def gallery_publish_target(store,target,converted):
     for m in target['matched']:
         count=len(converted[m['folder']]); galleries.append({'variantId':m['variant_id'],'mediaIds':new[pos:pos+count]}); pos+=count
     out={'new_images':len(new),'old_removed':len(old_images),'warnings':warnings,'status':'COMPLETED'}
+    track.phase('gallery')
     try:
         result=gallery_app_call('POST',body={'shop':gallery_shop_domain(store),'productId':gid,'galleries':galleries},store_code=store['code'])
         for r in result.get('results',[]):
@@ -5156,41 +5199,70 @@ def gallery_publish_target(store,target,converted):
     if out['status']=='COMPLETED' and warnings: out['status']='COMPLETED_WITH_WARNINGS'
     return out
 
-def gallery_converted(root,product,cache):
+def gallery_converted(root,product,cache,track):
     """Convierte a WebP, una sola vez por producto, las fotos de todas sus carpetas de SKU (en el orden de la política)."""
     if product['name'] not in cache:
-        def webp(path):
-            data,name=gal.to_webp(path)
-            return name,data
-        cache[product['name']]={v['folder']:[webp(os.path.join(root,product['name'],v['folder'],f)) for f in v['files']] for v in product['variants']}
+        total=sum(len(v['files']) for v in product['variants']); done=0; out={}
+        for v in product['variants']:
+            out[v['folder']]=[]
+            for f in v['files']:
+                track.phase('convert',done,total)
+                data,name=gal.to_webp(os.path.join(root,product['name'],v['folder'],f))
+                out[v['folder']].append((name,data)); done+=1
+        cache[product['name']]=out
     return cache[product['name']]
 
-def gallery_process(store,product,mode,root,cache):
-    row={'product':product['name'],'store':store['code'],'status':'OK','targets':[],'warnings':[],'error':None}
+GALLERY_TARGET_DONE=('COMPLETED','COMPLETED_WITH_WARNINGS')
+
+def gallery_carry(results,products,stores):
+    """Lo que un relanzado puede dar por hecho de un trabajo anterior: unidades (producto × tienda) terminadas bien y,
+    en las que quedaron a medias, las fichas ya publicadas. Devuelve (filas, unidades_pendientes)."""
+    rows=[]; full=0
+    for p in products:
+        mine=[r for r in results if r['product']==p['name'] and r.get('store') in stores]
+        # Si no apareció en ninguna tienda se vuelve a buscar en todas (se habrá corregido algún SKU).
+        nowhere=len(mine)==len(stores) and all(r['status']=='NOT_FOUND' for r in mine)
+        for r in mine:
+            if r['status'] in ('OK','NOT_FOUND') and not nowhere:
+                rows.append(dict(r,targets=[dict(t,carried=True) for t in r['targets']])); full+=1
+                continue
+            done=[dict(t,carried=True) for t in r['targets'] if t.get('status') in GALLERY_TARGET_DONE]
+            if done: rows.append({'product':r['product'],'store':r['store'],'status':'PARTIAL','targets':done,'warnings':[],'error':None})
+    return rows,len(products)*len(stores)-full
+
+def gallery_process(store,product,mode,root,cache,track,row,save):
+    """Procesa un producto en una tienda sobre `row` (que puede traer fichas ya publicadas) y guarda tras cada ficha."""
+    done={t['product_id'] for t in row['targets']}
     try:
+        track.phase('search')
         plan=gallery_resolve(store,product)
         if plan['status']=='NOT_FOUND':
-            row['status']='NOT_FOUND'; row['warnings'].append(plan['message']); return row
+            row['status']='OK' if done else 'NOT_FOUND'; row['warnings'].append(plan['message']); return
         row['warnings']+=[f'Producto omitido «{s["title"]}»: {s["reason"]}' for s in plan['skipped']]
         if plan['archived']: row['warnings'].append('Productos archivados omitidos: '+' | '.join(plan['archived']))
-        for t in plan['targets']:
+        pending=[t for t in plan['targets'] if t['product_id'] not in done]
+        for index,t in enumerate(pending,1):
             item={'title':t['title'],'product_id':t['product_id'],'variants':len(t['matched']),'new_images':sum(len(m['files']) for m in t['matched'])}
+            track.target(index,len(pending),t['title'])
             try:
                 if mode=='check':
+                    track.phase('count')
                     item['old_images']=sum(1 for m in gallery_media(store,t['product_id']) if m['mediaContentType']=='IMAGE'); item['status']='CHECKED'
                 else:
-                    item.update(gallery_publish_target(store,t,gallery_converted(root,product,cache)))
+                    converted=gallery_converted(root,product,cache,track)
+                    track.phase('upload',0,item['new_images'])
+                    item.update(gallery_publish_target(store,t,converted,track))
             except HTTPException as exc: item['status']='ERROR'; item['error']=str(exc.detail)[:600]
             except Exception as exc:
                 logging.getLogger('hub.gallery').exception('Galería %s/%s',store['code'],t['product_id'])
                 item['status']='ERROR'; item['error']=f'{type(exc).__name__}: {exc}'[:600]
-            row['targets'].append(item)
-        if any(i['status']=='ERROR' for i in row['targets']): row['status']='ERROR'
+            item['seconds']=track.end_target()
+            row['targets'].append(item); save()
+        row['status']='ERROR' if any(i['status']=='ERROR' for i in row['targets']) else 'OK'
     except HTTPException as exc: row['status']='ERROR'; row['error']=str(exc.detail)[:600]
     except Exception as exc:
         logging.getLogger('hub.gallery').exception('Galería %s/%s',store['code'],product['name'])
         row['status']='ERROR'; row['error']=f'{type(exc).__name__}: {exc}'[:600]
-    return row
 
 def _gallery_cancelled(job_id):
     with pool.connection() as c:
@@ -5199,13 +5271,15 @@ def _gallery_cancelled(job_id):
 def _gallery_step():
     """Procesa un trabajo pendiente (un zip con varios productos). False si no hay nada que hacer."""
     with pool.connection() as c:
-        row=c.execute("UPDATE gallery_jobs SET state='RUNNING',started_at=now(),updated_at=now() WHERE id=(SELECT id FROM gallery_jobs WHERE state='PENDING' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,mode,stores,work_dir").fetchone()
+        row=c.execute("UPDATE gallery_jobs SET state='RUNNING',started_at=now(),updated_at=now() WHERE id=(SELECT id FROM gallery_jobs WHERE state='PENDING' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING id,mode,stores,work_dir,resumed_from,results").fetchone()
     if not row: return False
-    job_id,mode,codes,root=row
-    results,warnings,error=[],[],None
-    def save(progress):
+    job_id,mode,codes,root,resumed_from,previous=row
+    # Solo un relanzado parte de resultados anteriores; una comprobación repetida tras un reinicio empieza de cero.
+    results=previous if resumed_from else []
+    warnings,error,track=[],None,None
+    def save(progress=None):
         with pool.connection() as c:
-            c.execute('UPDATE gallery_jobs SET results=%s,warnings=%s,progress=%s,updated_at=now() WHERE id=%s',(Jsonb(results),Jsonb(warnings),progress,job_id))
+            c.execute('UPDATE gallery_jobs SET results=%s,warnings=%s,progress=COALESCE(%s,progress),updated_at=now() WHERE id=%s',(Jsonb(results),Jsonb(warnings),progress,job_id))
     try:
         stores=[]
         for code in codes:
@@ -5214,17 +5288,29 @@ def _gallery_step():
             else: warnings.append(f'Tienda {code}: sin dominio o token, omitida')
         if not stores: raise RuntimeError('Ninguna de las tiendas elegidas tiene dominio y token')
         products,_=gal.scan(root)
+        finished={(r['product'],r['store']) for r in results if r['status'] in ('OK','NOT_FOUND')}
+        track=GalleryTracker(job_id,len(products)*len(stores),len(finished))
         cache={}; cancelled=False
         for index,product in enumerate(products,1):
             if _gallery_cancelled(job_id): cancelled=True; break
-            save(f'Producto {index} de {len(products)}: {product["name"]}')
+            todo=[s for s in stores if (product['name'],s['code']) not in finished]
+            if not todo: continue
+            where={'product':product['name'],'product_index':index,'products_total':len(products),'store':None}
+            label=f'Producto {index} de {len(products)}: {product["name"]}'
+            track.unit(**where); save(label); track.phase('validate')
             problems=list(product['errors'])
             if not problems: problems=gal.validate_images(root,product)
             if problems:
-                results.append({'product':product['name'],'store':None,'status':'ERROR','targets':[],'warnings':[],'error':' · '.join(problems)[:1500]}); continue
-            rows=[]
-            for store in stores:
-                rows.append(gallery_process(store,product,mode,root,cache)); results.append(rows[-1]); save(f'Producto {index} de {len(products)}: {product["name"]} ({store["code"]})')
+                results.append({'product':product['name'],'store':None,'status':'ERROR','targets':[],'warnings':[],'error':' · '.join(problems)[:1500]}); save(); track.advance(len(todo)); continue
+            for store in todo:
+                at=next((n for n,r in enumerate(results) if r['product']==product['name'] and r['store']==store['code']),None)
+                kept=results[at]['targets'] if at is not None else []
+                current={'product':product['name'],'store':store['code'],'status':'RUNNING','targets':kept,'warnings':[],'error':None}
+                if at is None: results.append(current)
+                else: results[at]=current
+                track.unit(**dict(where,store=store['code'])); save(f'{label} ({store["code"]})')
+                gallery_process(store,product,mode,root,cache,track,current,save); save(); track.advance()
+            rows=[r for r in results if r['product']==product['name'] and r['store']]
             if all(r['status']=='NOT_FOUND' for r in rows):
                 results.append({'product':product['name'],'store':None,'status':'ERROR','targets':[],'warnings':[],'error':'Ningún SKU del producto existe en las tiendas elegidas'})
             cache.pop(product['name'],None)
@@ -5233,7 +5319,7 @@ def _gallery_step():
         logging.getLogger('hub.gallery').exception('Trabajo de galería %s',job_id)
         state,error='ERROR',f'{type(exc).__name__}: {exc}'[:600]
     with pool.connection() as c:
-        c.execute("UPDATE gallery_jobs SET state=%s,results=%s,warnings=%s,error=%s,progress='',finished_at=now(),updated_at=now() WHERE id=%s",(state,Jsonb(results),Jsonb(warnings),error,job_id))
+        c.execute("UPDATE gallery_jobs SET state=%s,results=%s,warnings=%s,error=%s,progress='',activity=COALESCE(%s,activity),finished_at=now(),updated_at=now() WHERE id=%s",(state,Jsonb(results),Jsonb(warnings),error,Jsonb(track.snapshot()) if track else None,job_id))
     return True
 
 def _gallery_cleanup():
@@ -5256,13 +5342,18 @@ def _gallery_runner():
         if not busy: time.sleep(3)
 
 def gallery_job_payload(row):
-    keys=['id','mode','state','stores','filename','size_bytes','products','results','warnings','progress','error','created_at','started_at','finished_at','source_job_id','work_dir']
+    keys=['id','mode','state','stores','filename','size_bytes','products','results','warnings','progress','error','created_at','started_at','finished_at','source_job_id','work_dir','activity','resumed_from','resumed_by','server_now','updated_at']
     job=dict(zip(keys,row))
     job['has_content']=bool(job.pop('work_dir'))
-    for k in ('created_at','started_at','finished_at'): job[k]=job[k].isoformat() if job[k] else None
+    job['pending_units']=0
+    if job['mode']=='publish' and job['state'] in GALLERY_RESUMABLE:
+        job['pending_units']=gallery_carry(job['results'],job['products'],job['stores'])[1]
+    job['can_resume']=bool(job['pending_units'] and job['has_content'] and not job['resumed_by'])
+    for k in ('created_at','started_at','finished_at','server_now','updated_at'): job[k]=job[k].isoformat() if job[k] else None
     return job
 
-GALLERY_COLUMNS='id,mode,state,stores,filename,size_bytes,products,results,warnings,progress,error,created_at,started_at,finished_at,source_job_id,work_dir'
+GALLERY_RESUMABLE=('ERROR','CANCELLED','DONE_WITH_ERRORS')
+GALLERY_COLUMNS='id,mode,state,stores,filename,size_bytes,products,results,warnings,progress,error,created_at,started_at,finished_at,source_job_id,work_dir,activity,resumed_from,(SELECT n.id FROM gallery_jobs n WHERE n.resumed_from=gallery_jobs.id) AS resumed_by,now() AS server_now,updated_at'
 
 def _gallery_pick_stores(codes):
     available={s['code'] for s in shopify_stores() if s['domain'] and s['token']}
@@ -5327,11 +5418,40 @@ def gallery_publish_job(job_id:int,user=Depends(operator)):
     work_dir,codes,filename,size,products,warnings=src
     if not work_dir or not os.path.isdir(work_dir): raise HTTPException(410,'El contenido de este zip ya se eliminó: vuelve a subirlo')
     base=os.path.join(GALLERY_DIR,uuid.uuid4().hex); content=os.path.join(base,'content'); os.makedirs(base)
-    try: shutil.copytree(work_dir,content,copy_function=os.link)  # enlaces duros: no duplica el espacio y cada trabajo borra el suyo
-    except OSError: shutil.rmtree(content,ignore_errors=True); shutil.copytree(work_dir,content)
+    gallery_copy_content(work_dir,content)
     with pool.connection() as c:
         row=c.execute(f"INSERT INTO gallery_jobs(mode,stores,filename,size_bytes,work_dir,products,warnings,source_job_id) VALUES('publish',%s,%s,%s,%s,%s,%s,%s) RETURNING {GALLERY_COLUMNS}",
           (codes,filename,size,content,Jsonb(products),Jsonb(warnings),job_id)).fetchone()
+    return gallery_job_payload(row)
+
+def gallery_copy_content(source,target):
+    try: shutil.copytree(source,target,copy_function=os.link,dirs_exist_ok=True)  # enlaces duros: no duplica el espacio y cada trabajo borra el suyo
+    except OSError: shutil.rmtree(target,ignore_errors=True); shutil.copytree(source,target)
+
+@app.post('/api/gallery/jobs/{job_id}/resume',tags=[GALLERY_TAG],summary='Relanzar los pendientes de una publicación',
+  responses={404:{'description':'Trabajo no encontrado'},409:{'description':'No hay nada que relanzar o ya se relanzó'},410:{'description':'El contenido ya se eliminó; hay que volver a subir el zip'}})
+def gallery_resume_job(job_id:int,user=Depends(operator)):
+    """Crea una publicación nueva con el mismo zip que solo procesa lo que no terminó bien (interrumpido, cancelado o con error).
+    Las fichas ya publicadas no se vuelven a tocar."""
+    base=None
+    try:
+        with pool.connection() as c:
+            src=c.execute('SELECT mode,state,work_dir,stores,filename,size_bytes,products,results,warnings FROM gallery_jobs WHERE id=%s FOR UPDATE',(job_id,)).fetchone()
+            if not src: raise HTTPException(404,'Trabajo no encontrado')
+            mode,state,work_dir,codes,filename,size,products,results,warnings=src
+            if mode!='publish' or state not in GALLERY_RESUMABLE: raise HTTPException(409,'Solo se relanza una publicación que se interrumpió, se canceló o terminó con errores')
+            newer=c.execute('SELECT id FROM gallery_jobs WHERE resumed_from=%s',(job_id,)).fetchone()
+            if newer: raise HTTPException(409,f'Este trabajo ya se relanzó como #{newer[0]}')
+            carried,pending=gallery_carry(results,products,codes)
+            if not pending: raise HTTPException(409,'No queda nada pendiente')
+            if not work_dir or not os.path.isdir(work_dir): raise HTTPException(410,'El contenido de este zip ya se eliminó: vuelve a subirlo')
+            base=os.path.join(GALLERY_DIR,uuid.uuid4().hex); content=os.path.join(base,'content'); os.makedirs(content)
+            gallery_copy_content(work_dir,content)
+            row=c.execute(f"INSERT INTO gallery_jobs(mode,stores,filename,size_bytes,work_dir,products,warnings,results,source_job_id,resumed_from) VALUES('publish',%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING {GALLERY_COLUMNS}",
+              (codes,filename,size,content,Jsonb(products),Jsonb(warnings),Jsonb(carried),job_id,job_id)).fetchone()
+    except BaseException:
+        if base: shutil.rmtree(base,ignore_errors=True)
+        raise
     return gallery_job_payload(row)
 
 @app.post('/api/gallery/jobs/{job_id}/cancel',tags=[GALLERY_TAG],summary='Cancelar un trabajo',description='Un trabajo en curso se detiene al terminar el producto que está procesando.',
@@ -5350,12 +5470,12 @@ GALLERY_BODY='''<main class="wrap"><h1>Galería de variantes</h1>
 <p class="muted" id="gallery-status" role="status" aria-live="polite"></p>
 <p class="muted">«Comprobar» valida el zip y muestra qué productos de cada tienda se actualizarían. «Publicar» reemplaza <strong>todas las fotos</strong> de esos productos directamente en Shopify; si las fotos nuevas no llegan a procesarse, no se toca el producto. Un producto con errores no impide procesar el resto.</p></form></section>
 <section class="card"><h2>Trabajos recientes</h2><div class="table-wrap"><table><thead><tr><th>#</th><th>Fecha</th><th>Archivo</th><th>Modo</th><th>Tiendas</th><th>Estado</th><th></th></tr></thead><tbody id="job-rows"><tr><td colspan="7" class="muted">Cargando…</td></tr></tbody></table></div></section>
-<section class="card" id="job-detail" hidden></section></main>
+<section class="card" id="job-detail" hidden><div id="job-head"></div><div id="job-live"></div><div id="job-body"></div></section></main>
 <script>
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function fetchJSON(url,options){const r=await fetch(url,options);let data={};try{data=await r.json()}catch{}if(!r.ok)throw new Error(typeof data.detail==='string'?data.detail:'Error al procesar la solicitud');return data}
 const STATE={PENDING:'En cola',RUNNING:'Procesando',DONE:'Terminado',DONE_WITH_ERRORS:'Terminado con errores',ERROR:'Error',CANCELLED:'Cancelado'};
-const RESULT={OK:'Correcto',CHECKED:'Comprobado',COMPLETED:'Publicado',COMPLETED_WITH_WARNINGS:'Publicado con avisos',NOT_FOUND:'No está en la tienda',ERROR:'Error'};
+const RESULT={RUNNING:'En curso',PARTIAL:'A medias',OK:'Correcto',CHECKED:'Comprobado',COMPLETED:'Publicado',COMPLETED_WITH_WARNINGS:'Publicado con avisos',NOT_FOUND:'No está en la tienda',ERROR:'Error'};
 const statusBox=document.querySelector('#gallery-status');let selected=null,timer=null;
 async function loadStores(){const data=await fetchJSON('/api/stores');const list=data.filter(s=>s.active&&s.has_token&&s.domain);document.querySelector('#gallery-stores').innerHTML=list.length?list.map(s=>'<label style="display:inline-block;margin-right:1rem"><input type="checkbox" class="store-pick" value="'+esc(s.code)+'" checked style="width:auto"> '+esc(s.code)+'</label>').join(''):'<span class="muted">No hay tiendas con dominio y token.</span>'}
 function pickedStores(){return [...document.querySelectorAll('.store-pick:checked')].map(x=>x.value)}
@@ -5370,19 +5490,45 @@ function send(mode){const file=document.querySelector('#zip').files[0];const cod
 document.querySelector('#btn-check').onclick=()=>send('check');document.querySelector('#btn-publish').onclick=()=>send('publish');
 function when(s){return s?new Date(s).toLocaleString('es-ES'):'—'}
 function renderJobs(jobs){const rows=document.querySelector('#job-rows');rows.innerHTML=jobs.length?jobs.map(j=>'<tr><td>'+j.id+'</td><td>'+esc(when(j.created_at))+'</td><td>'+esc(j.filename)+'</td><td>'+(j.mode==='publish'?'Publicar':'Comprobar')+'</td><td>'+esc(j.stores.join(', '))+'</td><td><span class="badge">'+esc(STATE[j.state]||j.state)+'</span>'+(j.progress?'<br><span class="muted">'+esc(j.progress)+'</span>':'')+'</td><td><button class="button" data-job="'+j.id+'">Ver</button></td></tr>').join(''):'<tr><td colspan="7" class="muted">Todavía no hay trabajos.</td></tr>'}
-function targetText(t){return esc(t.title)+' · '+t.variants+' variante(s) · '+t.new_images+' foto(s) nueva(s)'+(t.old_images!=null?' · '+t.old_images+' actual(es)':'')+(t.old_removed!=null?' · '+t.old_removed+' retirada(s)':'')+(t.status==='ERROR'?' — <strong>'+esc(t.error)+'</strong>':'')+((t.warnings||[]).length?'<br><span class="muted">'+t.warnings.map(esc).join('<br>')+'</span>':'')}
-function renderDetail(j){const box=document.querySelector('#job-detail');box.hidden=false;
+function targetText(t){return (t.carried?'<span class="muted">(ya publicado antes)</span> ':'')+esc(t.title)+' · '+t.variants+' variante(s) · '+t.new_images+' foto(s) nueva(s)'+(t.old_images!=null?' · '+t.old_images+' actual(es)':'')+(t.old_removed!=null?' · '+t.old_removed+' retirada(s)':'')+(t.seconds&&!t.carried?' · '+clock(sum(t.seconds)):'')+(t.status==='ERROR'?' — <strong>'+esc(t.error)+'</strong>':'')+((t.warnings||[]).length?'<br><span class="muted">'+t.warnings.map(esc).join('<br>')+'</span>':'')}
+const PHASE={validate:'Validando las fotos',search:'Buscando los SKU en la tienda',count:'Contando las fotos actuales',convert:'Convirtiendo a WebP',upload:'Subiendo fotos',wait:'Esperando a que Shopify las procese',remove:'Retirando las fotos antiguas',reorder:'Ordenando las fotos',gallery:'Escribiendo las minigalerías'};
+const sum=o=>Object.values(o||{}).reduce((a,b)=>a+b,0);
+function clock(sec){sec=Math.max(0,Math.round(sec));const h=Math.floor(sec/3600),m=Math.floor(sec%3600/60),s=sec%60;return h?h+' h '+m+' min':m?m+' min '+s+' s':s+' s'}
+function counters(j){const c={ok:0,warn:0,error:0,skipped:0,missing:0};for(const r of j.results||[]){if(r.status==='NOT_FOUND')c.missing++;if(r.error)c.error++;
+ c.skipped+=(r.warnings||[]).filter(w=>w.startsWith('Producto omitido')).length;
+ for(const t of r.targets||[]){if(t.status==='ERROR')c.error++;else if(t.status==='COMPLETED_WITH_WARNINGS')c.warn++;else c.ok++}}return c}
+function renderLive(){const j=current,box=document.querySelector('#job-live');if(!j)return;const a=j.activity||{},running=j.state==='RUNNING',skew=Date.parse(j.server_now)-fetchedAt,now=Date.now()+skew;
+ if(j.state==='PENDING'){box.innerHTML='<p class="muted">En cola: empezará cuando termine el trabajo anterior.</p>';return}
+ if(!a.total){box.innerHTML='';return}
+ const done=Math.min(a.total,a.done+(running?a.fraction||0:0)),pct=Math.floor(done*100/a.total),elapsed=j.started_at?((running?now:Date.parse(j.finished_at||j.updated_at))-Date.parse(j.started_at))/1000:0;
+ const worked=done-(a.carried||0),eta=running&&worked>0&&elapsed>10&&done/a.total>.03?elapsed*(a.total-done)/worked:null;
+ const c=counters(j),chip=(label,n,cls)=>'<span class="gal-count'+(n&&cls?' '+cls:'')+'"><strong>'+n+'</strong> '+label+'</span>';
+ let nowHtml='';
+ if(running&&a.product){nowHtml='<p class="gal-now"><strong>'+esc(a.product)+'</strong> (producto '+a.product_index+' de '+a.products_total+')'+(a.store?' · tienda <strong>'+esc(a.store)+'</strong>':'')+(a.title?'<br>Ficha '+a.target_index+' de '+a.targets_total+': '+esc(a.title):'')+(a.phase?'<br>'+esc(PHASE[a.phase]||a.phase)+(a.m?' · '+a.n+' de '+a.m:'')+' <span class="muted">('+clock((now-Date.parse(a.phase_since))/1000)+' en esta fase)</span>':'')+'</p>'}
+ else if(!running&&j.state!=='DONE'&&j.state!=='DONE_WITH_ERRORS'&&a.product){nowHtml='<p class="muted">Se detuvo en «'+esc(a.product)+'»'+(a.store?' · '+esc(a.store):'')+(a.title?' · '+esc(a.title):'')+(a.phase?' · '+esc(PHASE[a.phase]||a.phase):'')+'.</p>'}
+ const spent=Object.entries(a.seconds||{}).filter(x=>x[1]>=.5).sort((x,y)=>y[1]-x[1]),all=sum(a.seconds);
+ box.innerHTML='<div class="gal-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="'+pct+'"><i style="width:'+pct+'%"></i></div>'
+  +'<p><strong>'+pct+' %</strong> · '+Math.floor(a.done)+' de '+a.total+' combinaciones producto × tienda'+(a.carried?' (ya hechas antes: '+a.carried+')':'')+' · '+clock(elapsed)+(running?' transcurridos':' en total')+(eta!=null?' · quedan unos '+clock(eta)+' (estimación)':'')+'</p>'
+  +'<div class="gal-counts">'+chip(j.mode==='publish'?'fichas publicadas':'fichas comprobadas',c.ok,'ok')+chip('con avisos',c.warn,'warn')+chip('errores',c.error,'bad')+chip('fichas omitidas',c.skipped,'warn')+chip('no están en la tienda',c.missing)+'</div>'+nowHtml
+  +(spent.length?'<p class="muted">Tiempo por fase: '+spent.map(x=>esc(PHASE[x[0]]||x[0])+' '+clock(x[1])+' ('+Math.round(x[1]*100/all)+' %)').join(' · ')+'</p>':'')}
+let current=null,fetchedAt=0,bodyKey='';
+function renderDetail(j){const box=document.querySelector('#job-detail');box.hidden=false;current=j;fetchedAt=Date.now();renderLive();
+ const key=JSON.stringify([j.id,j.state,j.results,j.warnings,j.error,j.can_resume,j.resumed_by,j.has_content]);if(key===bodyKey)return;bodyKey=key;
  const prods=(j.products||[]).map(p=>'<tr><td>'+esc(p.name)+'</td><td>'+p.variants+'</td><td>'+p.images+'</td><td>'+((p.errors||[]).concat(p.warnings||[]).map(esc).join('<br>')||'—')+'</td></tr>').join('');
- const res=(j.results||[]).map(r=>'<tr><td>'+esc(r.product)+'</td><td>'+esc(r.store||'—')+'</td><td><span class="badge">'+esc(RESULT[r.status]||r.status)+'</span></td><td>'+((r.targets||[]).map(targetText).join('<br>')||'')+(r.error?'<strong>'+esc(r.error)+'</strong>':'')+((r.warnings||[]).length?'<br><span class="muted">'+r.warnings.map(esc).join('<br>')+'</span>':'')+'</td></tr>').join('');
- const actions=(j.mode==='check'&&['DONE','DONE_WITH_ERRORS'].includes(j.state)&&j.has_content?'<button class="button primary" id="act-publish">Publicar este zip</button> ':'')+(['PENDING','RUNNING'].includes(j.state)?'<button class="button" id="act-cancel">Cancelar</button>':'');
- box.innerHTML='<h2>Trabajo #'+j.id+' · '+esc(STATE[j.state]||j.state)+'</h2><p class="muted">'+esc(j.filename)+' · '+(j.mode==='publish'?'Publicar':'Comprobar')+' · '+esc(j.stores.join(', '))+(j.progress?' · '+esc(j.progress):'')+'</p>'+(j.error?'<p><strong>'+esc(j.error)+'</strong></p>':'')+((j.warnings||[]).length?'<p class="muted">'+j.warnings.map(esc).join('<br>')+'</p>':'')+'<div class="actions" style="margin-bottom:.75rem">'+actions+'</div>'
+ const res=(j.results||[]).map(r=>'<tr><td>'+esc(r.product)+'</td><td>'+esc(r.store||'—')+'</td><td><span class="badge">'+esc(r.status==='RUNNING'&&j.state!=='RUNNING'?'Interrumpido':RESULT[r.status]||r.status)+'</span></td><td>'+((r.targets||[]).map(targetText).join('<br>')||'')+(r.error?'<strong>'+esc(r.error)+'</strong>':'')+((r.warnings||[]).length?'<br><span class="muted">'+r.warnings.map(esc).join('<br>')+'</span>':'')+'</td></tr>').join('');
+ const actions=(j.mode==='check'&&['DONE','DONE_WITH_ERRORS'].includes(j.state)&&j.has_content?'<button class="button primary" id="act-publish">Publicar este zip</button> ':'')+(j.can_resume?'<button class="button primary" id="act-resume">Relanzar los pendientes ('+j.pending_units+')</button> ':'')+(['PENDING','RUNNING'].includes(j.state)?'<button class="button" id="act-cancel">Cancelar</button>':'');
+ const links=(j.resumed_from?'<p class="muted">Relanzado del trabajo #'+j.resumed_from+'.</p>':'')+(j.resumed_by?'<p class="muted">Sus pendientes se relanzaron en el trabajo #'+j.resumed_by+'.</p>':'')+(j.pending_units&&!j.has_content?'<p class="muted">Quedan pendientes, pero el contenido del zip ya se eliminó: vuelve a subirlo.</p>':'');
+ document.querySelector('#job-head').innerHTML='<h2>Trabajo #'+j.id+' · '+esc(STATE[j.state]||j.state)+'</h2><p class="muted">'+esc(j.filename)+' · '+(j.mode==='publish'?'Publicar':'Comprobar')+' · '+esc(j.stores.join(', '))+'</p>'+(j.error?'<p><strong>'+esc(j.error)+'</strong></p>':'')+((j.warnings||[]).length?'<p class="muted">'+j.warnings.map(esc).join('<br>')+'</p>':'')+links+'<div class="actions" style="margin-bottom:.75rem">'+actions+'</div>';
+ document.querySelector('#job-body').innerHTML=''
   +'<h3>Contenido del zip</h3><div class="table-wrap"><table><thead><tr><th>Producto</th><th>SKU</th><th>Fotos</th><th>Avisos</th></tr></thead><tbody>'+prods+'</tbody></table></div>'
   +'<h3>Resultado por tienda</h3>'+(res?'<div class="table-wrap"><table><thead><tr><th style="white-space:nowrap">Producto</th><th style="white-space:nowrap">Tienda</th><th>Estado</th><th>Detalle</th></tr></thead><tbody>'+res+'</tbody></table></div>':'<p class="muted">Aún sin resultados.</p>');
+ const res_=box.querySelector('#act-resume');if(res_)res_.onclick=async()=>{res_.disabled=true;try{const n=await fetchJSON('/api/gallery/jobs/'+j.id+'/resume',{method:'POST'});selected=n.id;refresh()}catch(e){statusBox.textContent=e.message;res_.disabled=false}};
  const pub=box.querySelector('#act-publish');if(pub)pub.onclick=async()=>{pub.disabled=true;try{const n=await fetchJSON('/api/gallery/jobs/'+j.id+'/publish',{method:'POST'});selected=n.id;refresh()}catch(e){statusBox.textContent=e.message;pub.disabled=false}};
  const can=box.querySelector('#act-cancel');if(can)can.onclick=async()=>{can.disabled=true;try{await fetchJSON('/api/gallery/jobs/'+j.id+'/cancel',{method:'POST'});refresh()}catch(e){statusBox.textContent=e.message}}}
-async function refresh(){try{const jobs=await fetchJSON('/api/gallery/jobs');renderJobs(jobs);if(selected){const j=jobs.find(x=>x.id===selected);if(j)renderDetail(j)}
-  clearTimeout(timer);timer=setTimeout(refresh,jobs.some(j=>['PENDING','RUNNING'].includes(j.state))?3000:15000)}catch(e){statusBox.textContent=e.message;timer=setTimeout(refresh,15000)}}
+async function refresh(){clearTimeout(timer);try{const jobs=await fetchJSON('/api/gallery/jobs');if(!selected){const live=jobs.find(x=>x.state==='RUNNING');if(live)selected=live.id}renderJobs(jobs);if(selected){const j=jobs.find(x=>x.id===selected);if(j)renderDetail(j)}
+  clearTimeout(timer);timer=setTimeout(refresh,jobs.some(j=>['PENDING','RUNNING'].includes(j.state))?2000:15000)}catch(e){statusBox.textContent=e.message;timer=setTimeout(refresh,15000)}}
 document.querySelector('#job-rows').onclick=e=>{const b=e.target.closest('[data-job]');if(b){selected=Number(b.dataset.job);refresh()}};
+setInterval(()=>{if(current&&current.state==='RUNNING')renderLive()},1000);
 loadStores().catch(e=>{document.querySelector('#gallery-stores').textContent=e.message});refresh();
 </script>'''
 
