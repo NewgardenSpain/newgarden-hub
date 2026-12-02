@@ -14,6 +14,7 @@ import psycopg.errors
 from psycopg.types.json import Jsonb
 from .db import pool, initialize
 from . import audit
+from . import usage
 from .audit import ThreadPoolExecutor
 from .skumatch import bc_sku
 from . import apidocs
@@ -360,6 +361,7 @@ def shell(title, body, active=''):
         'review': '<path d="M4 4h16v16H4zM8 9h8M8 13h5"/><path d="m14 17 2 2 4-4"/>',
         'glossary': '<path d="M12 5v16M12 5C8 2 4 3 2 4v15c3-1 6-1 10 2 4-3 7-3 10-2V4c-3-1-6-2-10 1Z"/>',
         'skulinks': '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/>',
+        'usage': '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
         'apidocs': '<path d="m8 8-5 4 5 4M16 8l5 4-5 4M14 4l-4 16"/>',
         'stores': '<path d="M3 10v11h18V10M2 10l2-7h16l2 7M2 10h20M9 21v-7h6v7"/>',
         'stock': '<path d="M3 7h18v13H3zM3 7l3-4h12l3 4M9 12h6"/>',
@@ -368,7 +370,7 @@ def shell(title, body, active=''):
     }
     items = [('home','/','Resumen'),('admin','/admin','Administración'),('products','/products','Gestión de productos'),
              ('gallery','/gallery','Galería de variantes'),
-             ('batch','/products/batch','Traducción en lote'),('campaigns','/translation-campaigns','Campañas'),('review','/translation-batches','Revisión de lotes'),('stock','/stock','Control de stock'),('tags','/tags','Etiquetado masivo'),('collections','/collections','Traducir colecciones'),('glossary','/glossary','Glosario'),('skulinks','/sku-links','Emparejar SKU'),('stores','/stores','Tiendas'),('apidocs','/api-docs','Documentación API')]
+             ('batch','/products/batch','Traducción en lote'),('campaigns','/translation-campaigns','Campañas'),('review','/translation-batches','Revisión de lotes'),('stock','/stock','Control de stock'),('tags','/tags','Etiquetado masivo'),('collections','/collections','Traducir colecciones'),('glossary','/glossary','Glosario'),('skulinks','/sku-links','Emparejar SKU'),('stores','/stores','Tiendas'),('usage','/usage','Uso y auditoría'),('apidocs','/api-docs','Documentación API')]
     links = ''.join(f'<a class="nav-link {"active" if key==active else ""}" href="{url}" {"aria-current=page" if key==active else ""}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">{icons[key]}</svg>{label}</a>' for key,url,label in items)
     mark = '<span class="dotmark" aria-hidden="true">' + '<i></i>' * 9 + '</span>'
     body = body.replace('<main class="wrap">', '<main class="wrap" id="main-content" tabindex="-1">', 1)
@@ -5582,3 +5584,50 @@ loadStores().catch(e=>{document.querySelector('#gallery-stores').textContent=e.m
 @app.get('/gallery',response_class=HTMLResponse,tags=['Pantallas web'],summary='Galería de variantes')
 def gallery_page():
     return shell('Galería de variantes',GALLERY_BODY,'gallery')
+
+# --- Uso y auditoría: informe sobre lo capturado por hub.audit (solo lectura) ---
+USAGE_TAG='Uso y auditoría'
+
+def usage_filters(date_from:str|None=Query(None,alias='from',description='AAAA-MM-DD (por defecto, últimos 30 días)'),date_to:str|None=Query(None,alias='to'),
+  channel:str=Query('',description='web, mcp, api o fondo'),tool:str=Query('',max_length=80),store:str=Query('',max_length=12)):
+    return usage.Filters(date_from,date_to,channel,tool,store)
+
+def usage_sku_resources(sku,store):
+    """GID de variante, producto e inventario de un SKU en las tiendas, para buscar sus cambios. Solo lectura."""
+    stores=[s for s in shopify_stores() if s['domain'] and s['token'] and (not store or s['code']==store)]
+    query='query($q:String!){productVariants(first:20,query:$q){nodes{id sku product{id} inventoryItem{id}}}}'
+    safe=sku.replace('\\','').replace('"','')
+    results=run_per_store(stores,lambda st:admin_gql(st,query,{'q':f'sku:"{safe}"'}).get('productVariants',{}).get('nodes',[]),max_workers=6)
+    found={}
+    for r in results:
+        for v in (r.get('data') or []):
+            if (v.get('sku') or '').strip().casefold()==sku.casefold():
+                for gid in (v['id'],(v.get('product') or {}).get('id'),(v.get('inventoryItem') or {}).get('id')):
+                    if gid: found[gid]=True
+    return list(found),[r['store'] for r in results if not r['ok']]
+
+@app.get('/api/usage/summary',tags=[USAGE_TAG],summary='Informe de uso del periodo')
+def usage_summary(f=Depends(usage_filters)): return usage.summary(f)
+
+@app.get('/api/usage/writes',tags=[USAGE_TAG],summary='Cambios enviados a Shopify, con búsqueda por SKU, GID o texto')
+def usage_writes(q:str=Query('',max_length=200),limit:int=Query(100,ge=1,le=500),f=Depends(usage_filters)):
+    q=q.strip(); resources=[]; notes=[]
+    if q.startswith('gid://'): resources=[q]
+    elif q and ' ' not in q:
+        resources,failed=usage_sku_resources(q,f.store)
+        if resources: notes.append(f'«{q}» identificado como SKU: se incluyen los cambios de sus productos, variantes e inventario.')
+        if failed: notes.append('No se pudo consultar el SKU en: '+', '.join(failed)+'.')
+    return {'writes':usage.writes(f,q,resources,limit),'history':usage.history_trace(f,resources,limit),'notice':' '.join(notes)}
+
+def usage_csv(name,rows,columns):
+    return Response(usage.to_csv(rows,columns),media_type='text/csv; charset=utf-8',headers={'Content-Disposition':f'attachment; filename="{name}.csv"'})
+
+@app.get('/api/usage/events.csv',tags=[USAGE_TAG],summary='Exportar el uso (máx. 50.000 filas)')
+def usage_events_csv(f=Depends(usage_filters)): return usage_csv('uso',usage.events(f),usage.EVENT_COLUMNS)
+
+@app.get('/api/usage/writes.csv',tags=[USAGE_TAG],summary='Exportar los cambios (máx. 50.000 filas)')
+def usage_writes_csv(f=Depends(usage_filters)): return usage_csv('cambios',usage.writes(f,limit=usage.CSV_LIMIT),usage.WRITE_COLUMNS)
+
+@app.get('/usage',response_class=HTMLResponse,tags=['Pantallas web'],summary='Uso y auditoría')
+def usage_page(): return shell('Uso y auditoría',usage.PAGE,'usage')
+

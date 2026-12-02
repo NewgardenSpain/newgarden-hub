@@ -1,6 +1,6 @@
 # Auditoría de uso de las herramientas del hub
 
-2026-12-02. **Fase 1 (captura) implementada. Fase 2 (informe) pendiente.** La sección 2 describe la situación previa.
+2026-12-02. **Fase 1 (captura) implementada. Fase 2: informe en `/usage`, búsqueda de cambios, CSV e histórico parcial implementados; faltan los agregados diarios y la purga.** La sección 2 describe la situación previa.
 
 ## 1. Qué debe responder
 

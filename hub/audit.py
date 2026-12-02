@@ -369,10 +369,10 @@ PAGES = {'/': 'Resumen', '/admin': 'Administración', '/products': 'Gestión de 
          '/products/batch': 'Traducción en lote', '/translation-campaigns': 'Campañas', '/translation-batches': 'Revisión de lotes',
          '/stock': 'Control de stock', '/tags': 'Etiquetado masivo', '/collections': 'Traducir colecciones', '/glossary': 'Glosario',
          '/glossary/review': 'Glosario', '/sku-links': 'Emparejar SKU', '/stores': 'Tiendas', '/api-docs': 'Documentación API',
-         '/docs': 'Documentación API'}
+         '/docs': 'Documentación API', '/usage': 'Uso y auditoría'}
 PREFIXES = (
     ('/api/shopify/graphql', 'GraphQL Admin'), ('/api/shopify/', 'Gestión de productos'), ('/api/translate-cell', 'Gestión de productos'),
-    ('/api/translation-context', 'Contexto de traducción'), ('/api/translation-batches', 'Traducción en lote'),
+    ('/api/usage', 'Uso y auditoría'), ('/api/translation-context', 'Contexto de traducción'), ('/api/translation-batches', 'Traducción en lote'),
     ('/api/translation-campaigns', 'Campañas'), ('/api/translation-profiles', 'Tiendas'), ('/api/stores', 'Tiendas'),
     ('/api/glossary', 'Glosario'), ('/api/sku-candidates', 'Emparejar SKU'), ('/api/sku-links', 'Emparejar SKU'),
     ('/api/stock', 'Control de stock'), ('/api/tags', 'Etiquetado masivo'), ('/api/collections', 'Traducir colecciones'),
@@ -429,7 +429,8 @@ class Middleware:
 
     async def __call__(self, scope, receive, send):
         path = scope.get('path', '')
-        if scope['type'] != 'http' or not (path.startswith('/api/') or path in PAGES):
+        # Consultar el propio informe no infla las cifras: solo cuenta abrir su pantalla.
+        if scope['type'] != 'http' or not (path.startswith('/api/') or path in PAGES) or path.startswith('/api/usage/'):
             return await self.app(scope, receive, send)
         try:
             headers = {k.decode('latin-1').lower(): v.decode('latin-1') for k, v in scope.get('headers', [])}
