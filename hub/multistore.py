@@ -4,9 +4,10 @@ Sin dependencias de hub.app para evitar importaciones circulares: las funciones
 reciben el ejecutor GraphQL como argumento.
 """
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 from fastapi import HTTPException
+
+from .audit import ThreadPoolExecutor
 
 
 def run_per_store(stores, fn, max_workers=4):

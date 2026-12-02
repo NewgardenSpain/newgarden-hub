@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from typing import Any
 import csv, hashlib, io, json, logging, os, html, re, shutil, threading, time, uuid
 import urllib.request, urllib.error
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import as_completed
 from urllib.parse import urlencode
 from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Depends, Request, Query
@@ -13,6 +13,8 @@ from pydantic import BaseModel, Field, field_validator
 import psycopg.errors
 from psycopg.types.json import Jsonb
 from .db import pool, initialize
+from . import audit
+from .audit import ThreadPoolExecutor
 from .skumatch import bc_sku
 from . import apidocs
 from .skufile import extract_skus
@@ -40,8 +42,10 @@ async def lifespan(app):
     threading.Thread(target=_stock_runner,name='stock-runner',daemon=True).start()
     threading.Thread(target=_gallery_runner,name='gallery-runner',daemon=True).start()
     yield
+    audit.flush()
 
 app=FastAPI(title='Newgarden Content Hub',version='0.1.0',lifespan=lifespan,docs_url=None,redoc_url=None)
+app.add_middleware(audit.Middleware)
 class ImportProduct(BaseModel):
     product_key:str=Field(min_length=1,max_length=120)
     source:dict
@@ -167,6 +171,10 @@ STYLE = '<style>' + Path(__file__).with_name('ui.css').read_text(encoding='utf-8
 SHOPIFY_API_VERSION=os.getenv('SHOPIFY_API_VERSION','2026-07')
 
 def shopify_graphql_payload(domain, token, query, variables=None, operation_name=None):
+    """Único punto de salida GraphQL a Shopify: las mutaciones quedan auditadas aquí."""
+    return audit.graphql_call(_shopify_send,domain,token,query,variables,operation_name)
+
+def _shopify_send(domain, token, query, variables=None, operation_name=None):
     url=f'https://{domain}/admin/api/{SHOPIFY_API_VERSION}/graphql.json'
     body={'query':query,'variables':variables or {}}
     if operation_name: body['operationName']=operation_name
@@ -1877,6 +1885,10 @@ def gallery_app_call(method,params=None,body=None,store_code=None):
     url=base+'/api/variant-galleries'+('?'+urlencode(params) if params else '')
     req=urllib.request.Request(url,data=json.dumps(body).encode() if body is not None else None,method=method,
       headers={'Authorization':'Bearer '+key,'Content-Type':'application/json','User-Agent':'newgarden-content-hub'})
+    if method!='POST': return _gallery_app_send(req,method)
+    return audit.gallery_call(lambda:_gallery_app_send(req,method),code,body)
+
+def _gallery_app_send(req,method):
     try:
         with urllib.request.urlopen(req,timeout=60) as response: return json.loads(response.read())
     except urllib.error.HTTPError as exc:
@@ -2503,6 +2515,7 @@ def _campaign_step():
                 c.execute("UPDATE translation_campaign_items SET state='PENDING',started_at=NULL WHERE id=%s",(item_id,))
                 c.execute("UPDATE translation_campaigns SET state='PAUSED',error=%s,updated_at=now() WHERE id=%s",('Cuota de DeepL agotada: la campaña está en pausa. Amplía el plan o espera a la renovación y pulsa Reanudar.',campaign_id))
             return True
+    audit.note_error(error)
     with pool.connection() as c:
         c.execute('UPDATE translation_campaign_items SET state=%s,batch_id=%s,error=%s,finished_at=now() WHERE id=%s',(state,batch_id,error,item_id))
         c.execute('UPDATE translation_campaigns SET updated_at=now() WHERE id=%s',(campaign_id,))
@@ -2510,7 +2523,8 @@ def _campaign_step():
 
 def _campaign_runner():
     while True:
-        try: busy=_campaign_step()
+        try:
+            with audit.background('Campañas','paso de campaña') as job: busy=job.worked=_campaign_step()
         except Exception:
             logging.getLogger('hub.campaigns').exception('Error en el ejecutor de campañas'); busy=False
         if not busy: time.sleep(3)
@@ -2753,13 +2767,15 @@ def _stock_step():
     except Exception as exc:
         state,error='FAILED',str(getattr(exc,'detail',None) or exc)[:500]
         logging.getLogger('hub.stock').warning('Reaprovisionamiento %s (%s en %s) falló: %s',schedule_id,sku,code,error)
+    audit.note_error(error)
     with pool.connection() as c:
         c.execute("UPDATE stock_schedules SET state=%s,error=%s,applied_at=now() WHERE id=%s",(state,error,schedule_id))
     return True
 
 def _stock_runner():
     while True:
-        try: busy=_stock_step()
+        try:
+            with audit.background('Control de stock','reaprovisionamiento programado') as job: busy=job.worked=_stock_step()
         except Exception:
             logging.getLogger('hub.stock').exception('Error en el ejecutor de reaprovisionamientos'); busy=False
         if not busy: time.sleep(30)
@@ -3312,7 +3328,7 @@ def admin_audit(kind,store_code,gid,status,error=None,before=None,after=None,pay
     """Registra una operación de escritura. Un fallo de auditoría nunca debe ocultar el resultado de Shopify."""
     try:
         with pool.connection() as c:
-            op=c.execute("INSERT INTO admin_operations(operator,kind,mode,payload) VALUES(%s,%s,'single',%s) RETURNING id",(operator(),kind,Jsonb(payload or {}))).fetchone()[0]
+            op=c.execute("INSERT INTO admin_operations(operator,kind,mode,payload,request_id) VALUES(%s,%s,'single',%s,%s) RETURNING id",(operator(),kind,Jsonb(payload or {}),audit.request_id())).fetchone()[0]
             c.execute("INSERT INTO admin_operation_items(op_id,store_code,entity_gid,status,error,before,after) VALUES(%s,%s,%s,%s,%s,%s,%s)",(op,store_code,gid,status,error,Jsonb(before) if before is not None else None,Jsonb(after) if after is not None else None))
     except Exception:
         logging.getLogger('hub.admin').exception('No se pudo registrar la auditoría')
@@ -3735,7 +3751,7 @@ def admin_global_apply_store(st,scope,plan,changes):
 def admin_audit_global(kind,payload,stores_out):
     try:
         with pool.connection() as c:
-            op=c.execute("INSERT INTO admin_operations(operator,kind,mode,payload) VALUES(%s,%s,'global',%s) RETURNING id",(operator(),kind,Jsonb(payload))).fetchone()[0]
+            op=c.execute("INSERT INTO admin_operations(operator,kind,mode,payload,request_id) VALUES(%s,%s,'global',%s,%s) RETURNING id",(operator(),kind,Jsonb(payload),audit.request_id())).fetchone()[0]
             for s in stores_out:
                 if not s.get('results'):
                     c.execute("INSERT INTO admin_operation_items(op_id,store_code,entity_gid,status,error) VALUES(%s,%s,NULL,%s,%s)",(op,s['store'],'SKIPPED' if s.get('blocked') else 'FAILED',(s.get('error') or '; '.join(e['message'] for e in s.get('exceptions',[])))[:500]))
@@ -4376,7 +4392,7 @@ def _values_finish(st,x,label,value,results):
     try:
         with pool.connection() as c:
             if op is None or not c.execute("SELECT 1 FROM admin_operations WHERE id=%s AND kind='values.apply'",(op,)).fetchone():
-                op=c.execute("INSERT INTO admin_operations(operator,kind,mode,payload) VALUES(%s,'values.apply','single',%s) RETURNING id",(operator(),Jsonb({'store':st['code'],'metafield':label,'value':value}))).fetchone()[0]
+                op=c.execute("INSERT INTO admin_operations(operator,kind,mode,payload,request_id) VALUES(%s,'values.apply','single',%s,%s) RETURNING id",(operator(),Jsonb({'store':st['code'],'metafield':label,'value':value}),audit.request_id())).fetchone()[0]
             for vid,status,error,before in results:
                 c.execute("INSERT INTO admin_operation_items(op_id,store_code,entity_gid,status,error,before,after) VALUES(%s,%s,%s,%s,%s,%s,%s)",(op,st['code'],vid,status,error,Jsonb({label:before}) if before is not None else None,Jsonb({label:value}) if status=='OK' else None))
     except Exception:
@@ -4979,7 +4995,7 @@ def category_edit_apply(x:CategoryEdit):
     op=None
     try:
         with pool.connection() as c:
-            op=c.execute("INSERT INTO admin_operations(operator,kind,mode,payload) VALUES(%s,'category.edit','global',%s) RETURNING id",(operator(),Jsonb({'master':master_gid,'fields':x.fields,'stores':[p['store'] for p in plan],'partial_lists':x.partial_lists}))).fetchone()[0]
+            op=c.execute("INSERT INTO admin_operations(operator,kind,mode,payload,request_id) VALUES(%s,'category.edit','global',%s,%s) RETURNING id",(operator(),Jsonb({'master':master_gid,'fields':x.fields,'stores':[p['store'] for p in plan],'partial_lists':x.partial_lists}),audit.request_id())).fetchone()[0]
             for s in stores_out:
                 if not s['results']: c.execute("INSERT INTO admin_operation_items(op_id,store_code,entity_gid,status,error) VALUES(%s,%s,NULL,%s,%s)",(op,s['store'],'SKIPPED' if s.get('skipped') else 'FAILED',(s.get('skipped') or s.get('error') or '')[:500]))
                 for r in s['results']:
@@ -5348,6 +5364,7 @@ def _gallery_step():
     except Exception as exc:
         logging.getLogger('hub.gallery').exception('Trabajo de galería %s',job_id)
         state,error='ERROR',f'{type(exc).__name__}: {exc}'[:600]
+    audit.note_error(error)
     with pool.connection() as c:
         c.execute("UPDATE gallery_jobs SET state=%s,results=%s,warnings=%s,error=%s,progress='',activity=COALESCE(%s,activity),finished_at=now(),updated_at=now() WHERE id=%s",(state,Jsonb(results),Jsonb(warnings),error,Jsonb(track.snapshot()) if track else None,job_id))
     return True
@@ -5366,7 +5383,7 @@ def _gallery_runner():
     while True:
         try:
             if time.time()-last_cleanup>3600: _gallery_cleanup(); last_cleanup=time.time()
-            busy=_gallery_step()
+            with audit.background('Galería de variantes','procesar trabajo') as job: busy=job.worked=_gallery_step()
         except Exception:
             logging.getLogger('hub.gallery').exception('Error en el ejecutor de galerías'); busy=False
         if not busy: time.sleep(3)

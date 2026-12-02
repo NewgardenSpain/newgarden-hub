@@ -1,4 +1,5 @@
 import json, os, re, subprocess, time, urllib.error, urllib.request
+from . import audit
 from .db import pool, initialize
 from psycopg.types.json import Jsonb
 
@@ -180,7 +181,9 @@ def main():
                     conn.execute("UPDATE process_control SET state='STOPPED_QUOTA',last_incident=%s,updated_at=now() WHERE singleton",(Jsonb(incident),))
                     continue
                 try:
-                    out=generate(key,locale,source); validation=validate(out,source)
+                    with audit.background('Cola de traducción','traducir trabajo') as task:
+                        task.worked=True
+                        out=generate(key,locale,source); validation=validate(out,source)
                     with conn.transaction():
                         conn.execute('INSERT INTO localization_results(job_id,input,output,source_hash,prompt_version,rules_version,validation) VALUES(%s,%s,%s,%s,%s,%s,%s)',(jid,Jsonb(source),Jsonb(out),source_hash,os.getenv('TRANSLATION_PROVIDER','deepl').lower()+'-v1','rules-v1',Jsonb(validation)))
                         newstate='READY_FOR_REVIEW' if validation['ok'] else 'QA_FAILED'

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """MCP stdio bridge for the Newgarden Content Hub HTTP API."""
+import contextvars
 import json
 import os
 import sys
@@ -75,10 +76,15 @@ SHOP_LOCALES_QUERY = """query StoreLocales($published: Boolean) {
 }"""
 
 
+# Herramienta MCP en curso: el hub la anota en su auditoría de uso.
+CURRENT_TOOL = contextvars.ContextVar("mcp_tool", default="")
+
+
 def api(method, path, data=None):
     body = None if data is None else json.dumps(data, ensure_ascii=False).encode()
     req = urllib.request.Request(BASE_URL + path, data=body, method=method,
-        headers={"Content-Type": "application/json", "Accept": "application/json"})
+        headers={"Content-Type": "application/json", "Accept": "application/json",
+                 "X-Hub-Channel": "mcp", "X-Hub-MCP-Tool": CURRENT_TOOL.get()})
     try:
         with urllib.request.urlopen(req, timeout=180) as response:
             raw = response.read()
@@ -173,7 +179,9 @@ def handle(msg):
     if method == "tools/list": return {"tools": TOOLS}
     if method == "tools/call":
         try:
-            result = call_tool(params.get("name"), params.get("arguments") or {})
+            name = str(params.get("name") or "")
+            CURRENT_TOOL.set(name if any(t["name"] == name for t in TOOLS) else "")
+            result = call_tool(name, params.get("arguments") or {})
             response={"content": [{"type": "text", "text": json.dumps(result, ensure_ascii=False, default=str)}], "structuredContent": result if isinstance(result, dict) else {"result": result}}
             if has_shopify_errors(result): response["isError"]=True
             return response
