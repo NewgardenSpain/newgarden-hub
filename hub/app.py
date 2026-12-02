@@ -2156,10 +2156,15 @@ def staged_upload(store,source_url,resource='MODEL_3D'):
     if len(data)>100*1024*1024: raise HTTPException(413,f'{filename} supera 100 MB')
     return staged_upload_bytes(store,filename,mime,data,resource)
 
-def staged_upload_bytes(store,filename,mime,data,resource='MODEL_3D'):
-    """Sube unos bytes a Shopify (subida en dos pasos) y devuelve la `resourceUrl` para usarla como origen de un archivo o medio."""
-    target=(_shopify_mutation(store,STAGED_UPLOAD_MUTATION,{'input':[{'filename':filename,'mimeType':mime,'resource':resource,'httpMethod':'POST','fileSize':str(len(data))}]},'stagedUploadsCreate').get('stagedTargets') or [None])[0]
-    if not target: raise HTTPException(502,'Shopify no devolvió destino de subida')
+def staged_upload_targets(store,files,resource):
+    """Pide a Shopify, en una sola llamada, un destino de subida por cada (nombre, mime, bytes); se devuelven en el mismo orden."""
+    inputs=[{'filename':name,'mimeType':mime,'resource':resource,'httpMethod':'POST','fileSize':str(len(data))} for name,mime,data in files]
+    targets=_shopify_mutation(store,STAGED_UPLOAD_MUTATION,{'input':inputs},'stagedUploadsCreate').get('stagedTargets') or []
+    if len(targets)!=len(files) or not all(targets): raise HTTPException(502,'Shopify no devolvió destino de subida')
+    return targets
+
+def staged_upload_send(target,filename,mime,data):
+    """Envía los bytes a su destino y devuelve la `resourceUrl`."""
     boundary=uuid.uuid4().hex; body=b''
     for prm in target['parameters']: body+=f'--{boundary}\r\nContent-Disposition: form-data; name="{prm["name"]}"\r\n\r\n{prm["value"]}\r\n'.encode()
     body+=f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\nContent-Type: {mime}\r\n\r\n'.encode()+data+f'\r\n--{boundary}--\r\n'.encode()
@@ -2167,6 +2172,10 @@ def staged_upload_bytes(store,filename,mime,data,resource='MODEL_3D'):
     except urllib.error.HTTPError as exc: raise HTTPException(502,f'Falló la subida de {filename} (HTTP {exc.code})')
     except (urllib.error.URLError,TimeoutError) as exc: raise HTTPException(502,f'Falló la subida de {filename}: {exc}')
     return target['resourceUrl']
+
+def staged_upload_bytes(store,filename,mime,data,resource='MODEL_3D'):
+    """Sube unos bytes a Shopify (subida en dos pasos) y devuelve la `resourceUrl` para usarla como origen de un archivo o medio."""
+    return staged_upload_send(staged_upload_targets(store,[(filename,mime,data)],resource)[0],filename,mime,data)
 
 def copy_file_metafields(store,gid,spec,timeout=150):
     """Sube a la tienda destino los archivos de los metacampos de tipo archivo (imágenes, modelos 3D…) y los asigna."""
@@ -5036,6 +5045,10 @@ GALLERY_MAX_ZIP=int(os.getenv('GALLERY_MAX_ZIP_MB','1024'))*1024*1024
 GALLERY_RETENTION_DAYS=int(os.getenv('GALLERY_RETENTION_DAYS','7'))
 GALLERY_MEDIA_WAIT=int(os.getenv('GALLERY_MEDIA_WAIT_SEC','240'))
 GALLERY_TAG='Galería de variantes'
+# Fotos que se suben o convierten a la vez. Los productos y las tiendas siguen yendo de uno en uno.
+GALLERY_UPLOAD_WORKERS=max(1,int(os.getenv('GALLERY_UPLOAD_WORKERS','4')))
+GALLERY_CONVERT_WORKERS=max(1,int(os.getenv('GALLERY_CONVERT_WORKERS','3')))
+GALLERY_UPLOAD_BATCH=50
 
 GALLERY_VARIANTS_QUERY='query VariantsBySku($query: String!) { productVariants(first: 250, query: $query) { pageInfo { hasNextPage } nodes { id sku product { id title status variants(first: 250) { pageInfo { hasNextPage } nodes { id sku } } } } } }'
 GALLERY_MEDIA_QUERY='query ProductMedia($id: ID!) { product(id: $id) { media(first: 250) { pageInfo { hasNextPage } nodes { id mediaContentType } } } }'
@@ -5116,11 +5129,35 @@ def gallery_wait_ready(store,ids,timeout,on_poll=None):
         if pending: time.sleep(3)
     return ready,failed,pending
 
+def gallery_parallel(calls,workers,on_done):
+    """Ejecuta las llamadas con varios hilos y devuelve sus resultados en el orden de entrada. `on_done(n)` se llama desde
+    este hilo según van terminando. Al primer fallo se descartan las que no habían empezado y se propaga el error."""
+    out=[None]*len(calls)
+    executor=ThreadPoolExecutor(max_workers=workers)
+    try:
+        futures={executor.submit(call):i for i,call in enumerate(calls)}
+        for n,future in enumerate(as_completed(futures),1):
+            out[futures[future]]=future.result(); on_done(n)
+    finally:
+        executor.shutdown(wait=True,cancel_futures=True)
+    return out
+
+def gallery_upload(store,files,track):
+    """Sube las fotos de una ficha: destinos pedidos por lotes y envíos en paralelo. Devuelve las URL en el orden de `files`."""
+    sources=[]; total=len(files)
+    track.phase('upload',0,total)
+    for start in range(0,total,GALLERY_UPLOAD_BATCH):
+        batch=files[start:start+GALLERY_UPLOAD_BATCH]
+        targets=staged_upload_targets(store,batch,'IMAGE')
+        calls=[lambda t=t,f=f:staged_upload_send(t,*f) for t,f in zip(targets,batch)]
+        sources+=gallery_parallel(calls,GALLERY_UPLOAD_WORKERS,lambda n:track.phase('upload',start+n,total))
+    return sources
+
 class GalleryTracker:
     """Seguimiento en vivo de un trabajo: unidad (producto × tienda), ficha y fase en curso, y segundos gastados en cada fase.
     Escribir el seguimiento nunca debe interrumpir una publicación a medias, así que sus fallos solo se registran."""
     # Tramo de la ficha (inicio, fin) que ocupa cada fase en la barra; ajustado a lo que suele tardar cada una.
-    SPAN={'search':(0,0),'convert':(0,.3),'upload':(.3,.75),'wait':(.75,.9),'remove':(.9,.93),'reorder':(.93,.95),'gallery':(.95,1),'count':(0,1),'validate':(0,0)}
+    SPAN={'search':(0,0),'convert':(0,.17),'upload':(.17,.34),'wait':(.34,.78),'remove':(.78,.85),'reorder':(.85,.88),'gallery':(.88,1),'count':(0,1),'validate':(0,0)}
     def __init__(self,job_id,total,carried=0):
         self.job_id=job_id; self.seconds={}; self.target_seconds={}; self._since=None
         self.state={'total':total,'done':carried,'carried':carried,'fraction':0,'phase':None}
@@ -5159,10 +5196,7 @@ def gallery_publish_target(store,target,converted,track):
     before_ids={m['id'] for m in before}
     old_images=[m['id'] for m in before if m['mediaContentType']=='IMAGE']
     plan=[(m['folder'],name,data) for m in target['matched'] for name,data in converted[m['folder']]]
-    sources=[]
-    for folder,name,data in plan:
-        track.phase('upload',len(sources),len(plan))
-        sources.append(staged_upload_bytes(store,f'{folder}__{name}','image/webp',data,'IMAGE'))
+    sources=gallery_upload(store,[(f'{folder}__{name}','image/webp',data) for folder,name,data in plan],track)
     track.phase('wait',0,len(plan))
     _shopify_mutation(store,GALLERY_ADD_MEDIA,{'product':{'id':gid},'media':[{'originalSource':u,'mediaContentType':'IMAGE'} for u in sources]},'productUpdate')
     new=[m['id'] for m in gallery_media(store,gid) if m['id'] not in before_ids]
@@ -5202,14 +5236,10 @@ def gallery_publish_target(store,target,converted,track):
 def gallery_converted(root,product,cache,track):
     """Convierte a WebP, una sola vez por producto, las fotos de todas sus carpetas de SKU (en el orden de la política)."""
     if product['name'] not in cache:
-        total=sum(len(v['files']) for v in product['variants']); done=0; out={}
-        for v in product['variants']:
-            out[v['folder']]=[]
-            for f in v['files']:
-                track.phase('convert',done,total)
-                data,name=gal.to_webp(os.path.join(root,product['name'],v['folder'],f))
-                out[v['folder']].append((name,data)); done+=1
-        cache[product['name']]=out
+        paths=[os.path.join(root,product['name'],v['folder'],f) for v in product['variants'] for f in v['files']]
+        total=len(paths); track.phase('convert',0,total)
+        converted=iter(gallery_parallel([lambda p=p:gal.to_webp(p) for p in paths],GALLERY_CONVERT_WORKERS,lambda n:track.phase('convert',n,total)))
+        cache[product['name']]={v['folder']:[(name,data) for data,name in (next(converted) for _ in v['files'])] for v in product['variants']}
     return cache[product['name']]
 
 GALLERY_TARGET_DONE=('COMPLETED','COMPLETED_WITH_WARNINGS')
