@@ -1695,19 +1695,22 @@ def create_translation_batch(x:TranslationBatchRequest,user=Depends(operator)):
     allowed_skus=[sku,*[v.strip() for v in x.also_skus if v.strip()]] if x.variants_of_skus_only else None
     label_sku=', '.join(dict.fromkeys([sku,*[v.strip() for v in x.also_skus if v.strip()]]))
     source_locale=next((item['locale'] for item in shopify_shop_locales(source_store) if item.get('primary')),'es-ES')
-    targets=[]; target_locales={}; primaries={}
+    targets=[]; target_locales={}; primaries={}; creatable=set()
     for store in stores:
         if not store['token']: continue
         try: locales=shopify_shop_locales(store)
         except HTTPException: continue
         primaries[store['code']]=next((item['locale'] for item in locales if item.get('primary')),None)
         profiles=active_profiles(store['code'])
+        # Crear si no existe solo exige un perfil activo en el locale principal (no hace falta destino DeepL,
+        # p. ej. B2B/WEB): así esas tiendas pueden recibir productos nuevos sin ser destino de traducción.
+        if primaries[store['code']] and profiles.get(primaries[store['code']].lower()): creatable.add(store['code'])
         published=[item['locale'] for item in locales if item.get('published') and not (store['code']=='ES' and item.get('primary')) and (profiles.get(item['locale'].lower()) or {}).get('deepl_target')]
         targets.extend((store['code'],locale) for locale in published)
         if published: target_locales[store['code']]=published
     selected_stores=set(x.stores or ([x.store] if x.store else []))
     selected_locales={v.lower() for v in (x.locales or ([x.locale] if x.locale else []))}
-    usable_create=[c for c in x.create_stores if c in {t[0] for t in targets} and primaries.get(c) and (not selected_stores or c in selected_stores)]
+    usable_create=[c for c in x.create_stores if c in creatable and primaries.get(c) and (not selected_stores or c in selected_stores)]
     create_problems={c:'No se puede crear: la tienda no tiene locales publicados con perfil de traducción activo, o no está entre las tiendas seleccionadas' for c in x.create_stores if c not in usable_create}
     followup_locales={c:[l for (s,l) in targets if s==c and l!=primaries.get(c) and (not selected_locales or l.lower() in selected_locales)] for c in usable_create}
     if selected_stores: targets=[t for t in targets if t[0] in selected_stores]
