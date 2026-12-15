@@ -153,3 +153,9 @@ Para comprobar la interfaz de forma aislada, instala Playwright en tu entorno de
 
 - DeepL [Translate Text API](https://developers.deepl.com/api-reference/translate/request-translation) y [autenticación y endpoints](https://developers.deepl.com/docs/getting-started/auth).
 - Shopify [Manage translated content](https://shopify.dev/docs/apps/build/markets/manage-translated-content), [`translationsRegister`](https://shopify.dev/docs/api/admin-graphql/latest/mutations/translationsregister), [`productUpdate`](https://shopify.dev/docs/api/admin-graphql/latest/mutations/productUpdate) y [`metafieldsSet`](https://shopify.dev/docs/api/admin-graphql/latest/mutations/metafieldsSet): las traducciones necesitan el digest vigente; los cambios de contenido base actualizan únicamente el recurso elegido.
+
+## Editor de conexiones para Gardenpedia
+
+El formulario de `/store-connection` verifica la tienda en Shopify antes de guardar en `stores.config`. Las claves se guardan en la base de datos del hub sin cifrado adicional, igual que los tokens estáticos. Restringe el acceso al servidor y sus copias de seguridad. Mantén el servicio en localhost o LAN protegida con HTTPS. Actualizar credenciales sustituye también la referencia a las variables de entorno de esa tienda.
+
+Si Gardenpedia se abre desde otro host o puerto, define `GARDENPEDIA_ORIGIN` con su origen exacto (esquema, host y puerto, sin ruta). Por defecto se admite el mismo host en el puerto 8790. Las pruebas sin red se ejecutan con `python -m unittest scripts.test_connections` con httpx instalado.

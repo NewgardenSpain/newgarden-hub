@@ -439,7 +439,7 @@ class Middleware:
             log.exception('No se pudo iniciar la auditoría de la petición')
             return await self.app(scope, receive, send)
         body, reply, status = bytearray(), bytearray(), [500]
-        keep_body = scope['method'] not in ('GET', 'HEAD') and headers.get('content-type', '').startswith('application/json')
+        keep_body = path.rstrip('/') != '/api/store-connection' and scope['method'] not in ('GET', 'HEAD') and headers.get('content-type', '').startswith('application/json')
 
         async def audited_receive():
             message = await receive()

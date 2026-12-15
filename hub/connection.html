@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="es"><meta charset="utf-8"><title>Conexión de Shopify</title>
+<style>
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui;color:#222921;background:white}
+form,label{display:grid;gap:12px}label{gap:4px;font-weight:550}
+input,select,button{width:100%;font:inherit;padding:9px 10px;border:1px solid #ccd2cd;border-radius:8px;background:inherit;color:inherit}
+input:read-only{background:#f2f4f2;color:#596259}button{background:#1f6b3a;color:white;font-weight:600;cursor:pointer}
+button:disabled{opacity:.6;cursor:wait}p{margin:0;color:#58635a}#error{color:#b33325}
+[hidden],#error:empty{display:none}#client{display:grid;gap:12px}#client[hidden]{display:none}
+@media(prefers-color-scheme:dark){body,select{background:#202321;color:#f2f4f2}p{color:#c1cac1}#error{color:#ff9988}}
+</style>
+<form autocomplete="off">
+<label>Código de tienda<input name="code" required minlength="2" maxlength="12" placeholder="ES"></label>
+<label>Dominio de Shopify<input name="domain" required placeholder="tienda.myshopify.com" spellcheck="false"></label>
+<label>Método de conexión<select name="method"><option value="token">Access token</option><option value="client">Client ID y Client Secret</option></select></label>
+<label id="static">Access token de Admin API<input name="token" type="password" autocomplete="new-password" required></label>
+<div id="client" hidden>
+<label>Client ID<input name="client_id" spellcheck="false"></label>
+<label>Client Secret<input name="client_secret" type="password" autocomplete="new-password"></label>
+<p>La app debe estar instalada en una tienda de tu organización. El hub renovará el token automáticamente.</p>
+</div>
+<p id="info"></p>
+<p role="alert" id="error"></p>
+<button>Verificar y guardar</button>
+</form>
+<script>
+const form=document.querySelector('form'), fields=form.elements, params=new URLSearchParams(location.search)
+const edit=params.has('code'), button=form.querySelector('button'), error=document.querySelector('#error')
+if(edit) for(const key of ['code','domain']){
+  fields[key].value=params.get(key)
+  fields[key].readOnly=true
+}
+document.querySelector('#info').textContent=edit?'Al guardar se sustituirán las credenciales para todos los servicios del hub.':'La tienda quedará disponible para todos los servicios del hub.'
+fields.method.onchange=()=>{
+  const client=fields.method.value==='client'
+  document.querySelector('#static').hidden=client
+  document.querySelector('#client').hidden=!client
+  for(const key of ['token','client_id','client_secret']){
+    fields[key].disabled=key==='token'?client:!client
+    fields[key].required=!fields[key].disabled
+    fields[key].value=''
+  }
+  error.textContent=''
+}
+fields.method.onchange()
+form.onsubmit=async event=>{
+  event.preventDefault()
+  if(button.disabled)return
+  button.disabled=true
+  button.textContent='Verificando con Shopify…'
+  error.textContent=''
+  try{
+    const response=await fetch('/api/store-connection',{method:'POST',headers:{'Content-Type':'application/json','X-Hub-Editor':'1'},body:JSON.stringify({...Object.fromEntries(new FormData(form)),edit})})
+    const data=await response.json()
+    if(!response.ok){error.textContent=data.detail||'No se pudo guardar la conexión.';return}
+    form.reset()
+    form.textContent='Conexión guardada.'
+    parent.postMessage({type:'hub-saved',code:data.code},'*')
+  }catch{error.textContent='No se pudo confirmar el resultado. Comprueba la conexión del hub.'}
+  finally{button.disabled=false;button.textContent='Verificar y guardar'}
+}
+parent.postMessage({type:'hub-ready'},'*')
+</script></html>

@@ -205,28 +205,32 @@ PRODUCT_SELECTION='''id title descriptionHtml handle vendor productType status t
 _TOKEN_CACHE={}
 _TOKEN_LOCK=threading.Lock()
 
-def env_credentials(config):
-    """(client_id, secret) de una tienda con `credentials_env` en su configuración, o None."""
+def store_credentials(config):
+    """Credenciales de la tienda guardadas en el hub o en variables de entorno."""
+    if config and config.get('client_id') and config.get('client_secret'):
+        return config['client_id'], config['client_secret']
     prefix=(config or {}).get('credentials_env')
     if not prefix: return None
     client_id=os.getenv(f'{prefix}_CLIENT_ID','').strip(); secret=os.getenv(f'{prefix}_CLIENT_SECRET','').strip()
     return (client_id,secret) if client_id and secret else None
 
-def store_token(domain,config):
-    """Token de Admin API de una tienda. Si tiene `credentials_env`, se pide con client credentials y se
+def store_token(domain,config,*,verify=False):
+    """Token de Admin API de una tienda. Si tiene credenciales de app, se pide con client credentials y se
     renueva solo antes de caducar (duran 24 h); si no hay credenciales o falla, se usa `admin_token`."""
     static=(config or {}).get('admin_token') or ''
-    credentials=env_credentials(config)
+    credentials=store_credentials(config)
     if not credentials or not domain: return static
+    key=(domain,hashlib.sha256(json.dumps(credentials).encode()).digest())
     with _TOKEN_LOCK:
-        cached=_TOKEN_CACHE.get(domain)
+        cached=_TOKEN_CACHE.get(key) if not verify else None
         if cached and cached[1]>time.time(): return cached[0]
         try:
             request=urllib.request.Request(f'https://{domain}/admin/oauth/access_token',data=json.dumps({'client_id':credentials[0],'client_secret':credentials[1],'grant_type':'client_credentials'}).encode(),headers={'Content-Type':'application/json'},method='POST')
             with urllib.request.urlopen(request,timeout=20) as response: data=json.loads(response.read())
             token=data['access_token']
             # Se renueva 10 minutos antes de que caduque.
-            _TOKEN_CACHE[domain]=(token,time.time()+max(int(data.get('expires_in',86400))-600,60))
+            if verify: return token
+            _TOKEN_CACHE[key]=(token,time.time()+max(int(data.get('expires_in',86400))-600,60))
             return token
         except Exception as exc:
             logging.getLogger('hub.shopify').warning('No se pudo renovar el token de %s: %s',domain,type(exc).__name__)
@@ -875,7 +879,7 @@ document.querySelector('#f-q').addEventListener('input',()=>{clearTimeout(qTimer
 def list_stores():
     with pool.connection() as c:
         rows=c.execute("SELECT s.code,s.domain,s.active,s.config,COALESCE(array_agg(l.locale) FILTER (WHERE l.locale IS NOT NULL),'{}') FROM stores s LEFT JOIN store_locales l ON l.store_code=s.code GROUP BY s.code ORDER BY s.code").fetchall()
-    return [{'code':r[0],'domain':r[1] or '', 'active':r[2], 'has_token':bool((r[3] or {}).get('admin_token')) or env_credentials(r[3]) is not None, 'locales':r[4]} for r in rows]
+    return [{'code':r[0],'domain':r[1] or '', 'active':r[2], 'has_token':bool((r[3] or {}).get('admin_token')) or store_credentials(r[3]) is not None, 'locales':r[4]} for r in rows]
 
 @app.get('/api/translation-profiles')
 def list_translation_profiles():
@@ -2320,22 +2324,31 @@ def apply_translation_batch(batch_id:int,x:TranslationBatchItemIds|None=None,use
     apply_batch_items(batch_id,rows,user)
     return translation_batch_payload(batch_id)
 
+from .connections import install_connections
+install_connections(app, pool, store_token, shopify_graphql)
+
 @app.put('/api/stores')
 def save_store(x:StoreConfig):
     domain=x.domain.lower().removeprefix('https://').removeprefix('http://').strip('/')
     if not domain.endswith('.myshopify.com'): raise HTTPException(400,'Usa el dominio *.myshopify.com')
     with pool.connection() as c:
-        prior=c.execute("SELECT config FROM stores WHERE code=%s",(x.code,)).fetchone()
+        prior=c.execute("SELECT config,domain FROM stores WHERE code=%s FOR UPDATE",(x.code,)).fetchone()
+        if prior and prior[1] and prior[1]!=domain and (store_credentials(prior[0]) or (prior[0].get('admin_token') and not x.token)):
+            raise HTTPException(409,'No se pueden trasladar credenciales a otro dominio')
         prior_config=(prior[0] if prior else None) or {}
         token=x.token or prior_config.get('admin_token') or ''
-        config={'admin_token':token} if token else {}
+        config=dict(prior_config)
+        if token: config['admin_token']=token
+        if x.token:
+            config.pop('client_id',None)
+            config.pop('client_secret',None)
         # Las credenciales por entorno (renovación automática del token) se conservan al guardar la tienda.
         if prior_config.get('credentials_env'): config['credentials_env']=prior_config['credentials_env']
         c.execute('INSERT INTO stores(code,domain,config,active) VALUES(%s,%s,%s,true) ON CONFLICT(code) DO UPDATE SET domain=EXCLUDED.domain,config=EXCLUDED.config,active=true',(x.code,domain,Jsonb(config)))
         c.execute('DELETE FROM store_locales WHERE store_code=%s',(x.code,))
         for locale in dict.fromkeys(x.locales):
             c.execute("INSERT INTO store_locales(store_code,locale,strategy) VALUES(%s,%s,'BASE')",(x.code,locale))
-    return {'code':x.code,'domain':domain,'active':True,'has_token':bool(token) or env_credentials(config) is not None,'locales':list(dict.fromkeys(x.locales))}
+    return {'code':x.code,'domain':domain,'active':True,'has_token':bool(token) or store_credentials(config) is not None,'locales':list(dict.fromkeys(x.locales))}
 
 @app.post('/api/products/import')
 def import_product(x:ImportProduct,user=Depends(operator)):
