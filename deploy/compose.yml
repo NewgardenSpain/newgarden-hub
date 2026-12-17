@@ -5,7 +5,7 @@ name: content-hub
 
 services:
   app:
-    image: newgarden-content-hub:1.0.0
+    image: newgarden-content-hub:1.0.1
     restart: unless-stopped
     read_only: true
     tmpfs:
@@ -41,7 +41,7 @@ services:
       options: { max-size: "10m", max-file: "5" }
 
   worker:
-    image: newgarden-content-hub:1.0.0
+    image: newgarden-content-hub:1.0.1
     restart: unless-stopped
     read_only: true
     tmpfs:
@@ -71,7 +71,7 @@ services:
   # MCP para Codex y Claude Code. Sin salida a Internet y sin acceso a la base: solo habla con `app`.
   # Cada petición exige un token personal (scripts/mcp_tokens.py) que valida el hub.
   mcp:
-    image: newgarden-content-hub:1.0.0
+    image: newgarden-content-hub:1.0.1
     restart: unless-stopped
     read_only: true
     tmpfs:

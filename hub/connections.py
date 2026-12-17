@@ -34,29 +34,8 @@ def parse_connection(body):
 
 
 def save_connection(body, pool, store_token, graphql):
-    code, domain, edit, config = parse_connection(body)
-    try:
-        token = store_token(domain, config, verify=True)
-        if not token or graphql(domain, token, '{ shop { myshopifyDomain } }')['shop']['myshopifyDomain'].lower() != domain:
-            raise ValueError()
-    except Exception:
-        raise HTTPException(422, 'No se pudo verificar la conexión. Revisa el dominio, las claves y la instalación de la app.') from None
-
-    with pool.connection() as conn:
-        conn.execute('LOCK TABLE stores IN SHARE ROW EXCLUSIVE MODE')
-        row = conn.execute('SELECT domain,config,active FROM stores WHERE code=%s', (code,)).fetchone()
-        if edit:
-            if not row or not row[2] or (row[0] or '').lower() != domain:
-                raise HTTPException(409, 'La tienda ha cambiado. Actualiza la lista.')
-            prior = dict(row[1])
-            for key in ('credentials_env', 'admin_token', 'client_id', 'client_secret'):
-                prior.pop(key, None)
-            conn.execute('UPDATE stores SET config=%s WHERE code=%s', (Jsonb({**prior, **config}), code))
-        else:
-            if row or conn.execute('SELECT 1 FROM stores WHERE lower(domain)=%s', (domain,)).fetchone():
-                raise HTTPException(409, 'Ya existe ese código o dominio en el hub. Edita la conexión existente.')
-            conn.execute('INSERT INTO stores(code,domain,active,config) VALUES(%s,%s,true,%s)', (code, domain, Jsonb(config)))
-    return {'code': code}
+    """Las credenciales ya no se guardan en el hub: se cargan en Platform (`credentials:set`)."""
+    raise HTTPException(410, 'Las credenciales de las tiendas se gestionan en Platform, no en el hub.')
 
 
 def install_connections(app, pool, store_token, graphql):

@@ -205,43 +205,16 @@ def shopify_graphql(domain, token, query, variables=None):
 
 PRODUCT_SELECTION='''id title descriptionHtml handle vendor productType status tags createdAt updatedAt seo { title description } featuredMedia { preview { image { url altText } } } images(first:50) { nodes { id url altText } } variants(first:100) { nodes { id title sku barcode position selectedOptions { name value } } pageInfo { hasNextPage endCursor } } metafields(first:100) { nodes { id namespace key type value compareDigest description } pageInfo { hasNextPage endCursor } }'''
 
-_TOKEN_CACHE={}
-_TOKEN_LOCK=threading.Lock()
+CREDENTIAL_KEYS=('admin_token','client_id','client_secret','credentials_env')
 
-def store_credentials(config):
-    """Credenciales de la tienda guardadas en el hub o en variables de entorno."""
-    if config and config.get('client_id') and config.get('client_secret'):
-        return config['client_id'], config['client_secret']
-    prefix=(config or {}).get('credentials_env')
-    if not prefix: return None
-    client_id=os.getenv(f'{prefix}_CLIENT_ID','').strip(); secret=os.getenv(f'{prefix}_CLIENT_SECRET','').strip()
-    return (client_id,secret) if client_id and secret else None
-
-def store_token(domain,config,*,verify=False):
-    """Token de Admin API de una tienda. Si tiene credenciales de app, se pide con client credentials y se
-    renueva solo antes de caducar (duran 24 h); si no hay credenciales o falla, se usa `admin_token`."""
-    static=(config or {}).get('admin_token') or ''
-    if domain and not verify and platform_client.enabled():
-        # Platform es el distribuidor de credenciales; lo local queda como respaldo temporal.
-        try: return platform_client.shopify_token(domain)
-        except Exception as exc: logging.getLogger('hub.shopify').warning('Platform no entregó token de %s: %s; se usa el respaldo local',domain,exc)
-    credentials=store_credentials(config)
-    if not credentials or not domain: return static
-    key=(domain,hashlib.sha256(json.dumps(credentials).encode()).digest())
-    with _TOKEN_LOCK:
-        cached=_TOKEN_CACHE.get(key) if not verify else None
-        if cached and cached[1]>time.time(): return cached[0]
-        try:
-            request=urllib.request.Request(f'https://{domain}/admin/oauth/access_token',data=json.dumps({'client_id':credentials[0],'client_secret':credentials[1],'grant_type':'client_credentials'}).encode(),headers={'Content-Type':'application/json'},method='POST')
-            with urllib.request.urlopen(request,timeout=20) as response: data=json.loads(response.read())
-            token=data['access_token']
-            # Se renueva 10 minutos antes de que caduque.
-            if verify: return token
-            _TOKEN_CACHE[key]=(token,time.time()+max(int(data.get('expires_in',86400))-600,60))
-            return token
-        except Exception as exc:
-            logging.getLogger('hub.shopify').warning('No se pudo renovar el token de %s: %s',domain,type(exc).__name__)
-            return static
+def store_token(domain,config=None,*,verify=False):
+    """Token de Admin API de una tienda. Platform es la única fuente de credenciales: el hub no guarda ni
+    intercambia ninguna. Si Platform no lo entrega, devuelve '' (la operación falla; no hay respaldo local)."""
+    if not domain or not platform_client.enabled(): return ''
+    try: return platform_client.shopify_token(domain)
+    except Exception as exc:
+        logging.getLogger('hub.shopify').warning('Platform no entregó token de %s: %s',domain,exc)
+        return ''
 
 def shopify_stores():
     with pool.connection() as c:
@@ -419,7 +392,7 @@ def home():
         glossary_count=c.execute('SELECT count(*) FROM translation_glossary WHERE enabled').fetchone()[0]
         memory_count=c.execute('SELECT count(*) FROM translation_memory').fetchone()[0]
         store_count=c.execute('SELECT count(*) FROM stores WHERE active').fetchone()[0]
-    deepl_ready=bool(platform_client.secret('deepl_auth_key','DEEPL_AUTH_KEY'))
+    deepl_ready=bool(platform_client.secret('deepl_auth_key'))
     provider_status='Configurado' if deepl_ready else 'Falta configurar la clave'
     provider_class='ready' if deepl_ready else 'needs-setup'
     body=f'''<main class="wrap"><section class="overview-intro"><div><span class="section-label">Catálogo / Traducción / Revisión</span><h1>Tu catálogo.<br>En cada idioma.</h1><p class="lede">Un espacio para traducir, comparar y cuidar cada palabra de tu catálogo. Con DeepL y el criterio de tu equipo.</p><div class="actions"><a class="button primary" href="/products">Explorar productos <span aria-hidden="true">↗</span></a><a class="button secondary" href="/products/batch">Traducir en lote</a></div></div><section class="workflow" aria-label="Flujo de traducción"><div class="workflow-head"><span>DE ORIGEN A DESTINO</span><span class="dotmark" aria-hidden="true">{'<i></i>' * 9}</span></div><ol><li><div><strong>Encuentra el producto</strong><small>Consulta tu catálogo en las tiendas conectadas.</small></div></li><li><div><strong>Traduce con contexto</strong><small>Aplica tu glosario y las correcciones guardadas.</small></div></li><li><div><strong>Revisa y guarda</strong><small>Decide qué campos llegan a Shopify.</small></div></li></ol></section></section><section class="overview-section" aria-labelledby="system-title"><div class="section-heading"><h2 id="system-title">Tu espacio de trabajo</h2><span class="muted">Configuración y conocimiento compartido</span></div><div class="system-grid"><article class="system-item"><h3>Motor de traducción</h3><strong class="{provider_class}">DeepL · {provider_status}</strong><p class="muted">La clave permanece en el servidor.</p></article><article class="system-item"><h3>Memoria y glosario</h3><strong>{memory_count} textos · {glossary_count} términos</strong><p class="muted">Correcciones que ayudan en la siguiente traducción.</p></article><article class="system-item"><h3>Catálogo conectado</h3><strong>{store_count} tiendas activas</strong><p class="muted">Conexiones disponibles para consultar el catálogo.</p></article></div></section><div class="resource-links"><a class="resource-link" href="/glossary"><strong>Una voz, en todos los idiomas</strong><span class="muted">Gestiona tus términos preferidos en el glosario.</span><span aria-hidden="true">↗</span></a><a class="resource-link" href="/stores"><strong>Conecta tus mercados</strong><span class="muted">Configura las tiendas y sus idiomas disponibles.</span><span aria-hidden="true">↗</span></a></div></main>'''
@@ -886,7 +859,7 @@ document.querySelector('#f-q').addEventListener('input',()=>{clearTimeout(qTimer
 def list_stores():
     with pool.connection() as c:
         rows=c.execute("SELECT s.code,s.domain,s.active,s.config,COALESCE(array_agg(l.locale) FILTER (WHERE l.locale IS NOT NULL),'{}') FROM stores s LEFT JOIN store_locales l ON l.store_code=s.code GROUP BY s.code ORDER BY s.code").fetchall()
-    return [{'code':r[0],'domain':r[1] or '', 'active':r[2], 'has_token':bool((r[3] or {}).get('admin_token')) or store_credentials(r[3]) is not None, 'locales':r[4]} for r in rows]
+    return [{'code':r[0],'domain':r[1] or '', 'active':r[2], 'has_token':platform_client.enabled(), 'locales':r[4]} for r in rows]
 
 @app.get('/api/translation-profiles')
 def list_translation_profiles():
@@ -1423,7 +1396,7 @@ def translate_cell(x:CellTranslateRequest,user=Depends(operator)):
             structured=[translate_leaf(item) for item in structured]
         if not translated_nodes: raise HTTPException(400,'El metacampo no contiene texto traducible')
         return {'translation':json.dumps(structured,ensure_ascii=False,separators=(',',':')),'memory_hit':memory_hits==translated_nodes,'glossary_terms':glossary_terms,'require_review':profile['require_review']}
-    if os.getenv('TRANSLATION_PROVIDER','deepl').lower()!='claude' and not platform_client.secret('deepl_auth_key','DEEPL_AUTH_KEY'): raise HTTPException(503,'DeepL no está configurado en el servidor')
+    if os.getenv('TRANSLATION_PROVIDER','deepl').lower()!='claude' and not platform_client.secret('deepl_auth_key'): raise HTTPException(503,'DeepL no está configurado en el servidor')
     with pool.connection() as c:
         exact=c.execute("""SELECT target_text FROM translation_memory
             WHERE target_store=%s
@@ -1893,11 +1866,11 @@ def gallery_shop_domain(store):
 
 def gallery_app_call(method,params=None,body=None,store_code=None):
     """Llama a /api/variant-galleries de la app «galería de variantes» (los metacampos $app solo los lee/escribe esa app).
-    Todas las instancias comparten la clave GALLERY_API_KEY (verificado en MX/UK/USA); GALLERY_API_KEY_<TIENDA> y GALLERY_APP_URL_<TIENDA> permiten sobreescribirlas."""
+    Todas las instancias comparten la clave `gallery_api_key` de Platform (verificado en MX/UK/USA); GALLERY_APP_URL_<TIENDA> permite sobreescribir la URL."""
     code=(store_code or '').upper()
     base=(os.getenv(f'GALLERY_APP_URL_{code}','').strip() or GALLERY_INSTANCE_URLS.get(code) or GALLERY_APP_URL).rstrip('/')
-    key=(os.getenv(f'GALLERY_API_KEY_{code}','').strip() if code else '') or platform_client.secret('gallery_api_key','GALLERY_API_KEY')
-    if not key: raise HTTPException(503,'La clave de la galería no está configurada (Platform ni GALLERY_API_KEY)')
+    key=platform_client.secret('gallery_api_key')
+    if not key: raise HTTPException(503,'La clave de la galería no está disponible en Platform')
     url=base+'/api/variant-galleries'+('?'+urlencode(params) if params else '')
     req=urllib.request.Request(url,data=json.dumps(body).encode() if body is not None else None,method=method,
       headers={'Authorization':'Bearer '+key,'Content-Type':'application/json','User-Agent':'newgarden-content-hub'})
@@ -2338,24 +2311,15 @@ install_connections(app, pool, store_token, shopify_graphql)
 def save_store(x:StoreConfig):
     domain=x.domain.lower().removeprefix('https://').removeprefix('http://').strip('/')
     if not domain.endswith('.myshopify.com'): raise HTTPException(400,'Usa el dominio *.myshopify.com')
+    if x.token: raise HTTPException(400,'Las credenciales de las tiendas se gestionan en Platform, no en el hub')
     with pool.connection() as c:
-        prior=c.execute("SELECT config,domain FROM stores WHERE code=%s FOR UPDATE",(x.code,)).fetchone()
-        if prior and prior[1] and prior[1]!=domain and (store_credentials(prior[0]) or (prior[0].get('admin_token') and not x.token)):
-            raise HTTPException(409,'No se pueden trasladar credenciales a otro dominio')
-        prior_config=(prior[0] if prior else None) or {}
-        token=x.token or prior_config.get('admin_token') or ''
-        config=dict(prior_config)
-        if token: config['admin_token']=token
-        if x.token:
-            config.pop('client_id',None)
-            config.pop('client_secret',None)
-        # Las credenciales por entorno (renovación automática del token) se conservan al guardar la tienda.
-        if prior_config.get('credentials_env'): config['credentials_env']=prior_config['credentials_env']
+        prior=c.execute("SELECT config FROM stores WHERE code=%s FOR UPDATE",(x.code,)).fetchone()
+        config={k:v for k,v in ((prior[0] if prior else None) or {}).items() if k not in CREDENTIAL_KEYS}
         c.execute('INSERT INTO stores(code,domain,config,active) VALUES(%s,%s,%s,true) ON CONFLICT(code) DO UPDATE SET domain=EXCLUDED.domain,config=EXCLUDED.config,active=true',(x.code,domain,Jsonb(config)))
         c.execute('DELETE FROM store_locales WHERE store_code=%s',(x.code,))
         for locale in dict.fromkeys(x.locales):
             c.execute("INSERT INTO store_locales(store_code,locale,strategy) VALUES(%s,%s,'BASE')",(x.code,locale))
-    return {'code':x.code,'domain':domain,'active':True,'has_token':bool(token) or store_credentials(config) is not None,'locales':list(dict.fromkeys(x.locales))}
+    return {'code':x.code,'domain':domain,'active':True,'has_token':platform_client.enabled(),'locales':list(dict.fromkeys(x.locales))}
 
 @app.post('/api/products/import')
 def import_product(x:ImportProduct,user=Depends(operator)):

@@ -1,7 +1,7 @@
 """Cliente de la API de credenciales de Platform (única fuente de credenciales).
 
 Se activa con PLATFORM_URL (p. ej. https://cloud-platform.newgarden.es) y PLATFORM_TOKEN (`ngs_…`).
-Sin esas variables `enabled()` es False y el hub sigue con sus credenciales locales (respaldo temporal).
+Sin esas variables `enabled()` es False y el hub no obtiene credenciales: no hay respaldo local.
 Nada de lo que devuelve Platform se registra en logs.
 """
 import json
@@ -69,12 +69,11 @@ def read(org, service, name, shop=None):
 _SECRETS = {}  # nombre -> (valor, expira_en_epoch)
 
 
-def secret(name, env_name):
+def secret(name):
     """Clave de servicio (servicio `other`) pedida a Platform, con caché de 5 min para que una rotación surta efecto.
-    Si Platform no está activado o no responde, se usa la variable de entorno como respaldo temporal."""
-    fallback = os.getenv(env_name, '').strip()
+    Si Platform no está activado o no responde, devuelve '' (el hub no guarda copias)."""
     if not enabled():
-        return fallback
+        return ''
     with _LOCK:
         cached = _SECRETS.get(name)
         if cached and cached[1] > time.time():
@@ -82,7 +81,7 @@ def secret(name, env_name):
     try:
         value = read(os.getenv('PLATFORM_ORG', 'newgarden'), 'other', name).strip()
     except Exception:
-        return fallback
+        return ''
     with _LOCK:
         _SECRETS[name] = (value, time.time() + 300)
-    return value or fallback
+    return value

@@ -81,8 +81,8 @@ def translate_texts(values, locale, **kw):
     return fn(values,locale,**kw)
 
 def deepl_translate(values, locale, handle_html=False, formality=None, source_lang=None):
-    key=platform_client.secret('deepl_auth_key','DEEPL_AUTH_KEY')
-    if not key: raise RuntimeError('DEEPL_AUTH: falta la clave de DeepL (Platform ni DEEPL_AUTH_KEY)')
+    key=platform_client.secret('deepl_auth_key')
+    if not key: raise RuntimeError('DEEPL_AUTH: falta la clave de DeepL en Platform')
     if not values: return []
     if len(json.dumps(values,ensure_ascii=False).encode())>120*1024:
         raise RuntimeError('Entrada DeepL supera el límite interno de 120 KiB')

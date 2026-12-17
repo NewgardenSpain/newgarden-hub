@@ -13,7 +13,7 @@ La clave de DeepL, la de galería y los tokens de Shopify se piden a Platform; n
 
 ## Alta
 ```bash
-docker build -t newgarden-content-hub:1.0.0 .
+docker build -t newgarden-content-hub:1.0.1 .
 sudo ng-deploy content-hub --compose deploy/compose.yml --routes deploy/routes.json --local --dry-run
 sudo ng-deploy content-hub --compose deploy/compose.yml --routes deploy/routes.json --local
 ```
@@ -29,7 +29,7 @@ La ruta del MCP necesita antes la entrada de `deploy/compose-policy.content-hub.
 
 ## Actualizar
 ```bash
-docker build -t newgarden-content-hub:1.0.1 .   # y subir la etiqueta en deploy/compose.yml
+docker build -t newgarden-content-hub:1.0.2 .   # y subir la etiqueta en deploy/compose.yml
 sudo ng-update content-hub --compose deploy/compose.yml --routes deploy/routes.json --local --data-external
 ```
 Las migraciones SQL se aplican solas al arrancar y no se revierten con el rollback de imagen.
