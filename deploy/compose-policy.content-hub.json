@@ -1,0 +1,10 @@
+{
+  "projects": {
+    "content-hub": {
+      "routes": [
+        {"host": "cloud-content-hub-mcp.newgarden.es", "path": "/mcp", "auth": "service"}
+      ],
+      "networks": [], "volumes": [], "binds": []
+    }
+  }
+}

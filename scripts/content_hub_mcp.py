@@ -78,13 +78,15 @@ SHOP_LOCALES_QUERY = """query StoreLocales($published: Boolean) {
 
 # Herramienta MCP en curso: el hub la anota en su auditoría de uso.
 CURRENT_TOOL = contextvars.ContextVar("mcp_tool", default="")
+# Cabeceras de identidad del usuario del MCP HTTP (token personal + secreto interno); vacías en el MCP stdio.
+IDENTITY = contextvars.ContextVar("mcp_identity", default={})
 
 
 def api(method, path, data=None):
     body = None if data is None else json.dumps(data, ensure_ascii=False).encode()
     req = urllib.request.Request(BASE_URL + path, data=body, method=method,
         headers={"Content-Type": "application/json", "Accept": "application/json",
-                 "X-Hub-Channel": "mcp", "X-Hub-MCP-Tool": CURRENT_TOOL.get()})
+                 "X-Hub-Channel": "mcp", "X-Hub-MCP-Tool": CURRENT_TOOL.get(), **IDENTITY.get()})
     try:
         with urllib.request.urlopen(req, timeout=180) as response:
             raw = response.read()

@@ -1,6 +1,6 @@
-"""Auditoría de uso del hub: qué herramientas se usan y qué se envía a escribir.
+"""Auditoría de uso del hub: qué herramientas se usan y qué se envía a escribir, y quién (identidad del SSO o `mcp:<etiqueta>`).
 
-No registra quién: ni personas, ni IPs, ni identificadores de equipo.
+No registra IPs ni identificadores de equipo.
 Ningún fallo de este módulo puede detener o alterar la operación auditada.
 """
 import contextvars, json, logging, os, queue, re, threading, time, uuid
@@ -11,6 +11,8 @@ from urllib.parse import parse_qs, urlsplit
 
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
+
+from . import identity
 
 log = logging.getLogger('hub.audit')
 
@@ -48,9 +50,10 @@ def _run(fn):
 
 # --- Contexto de la operación en curso -------------------------------------------------
 class Context:
-    def __init__(self, channel, request_id=None):
+    def __init__(self, channel, request_id=None, actor=None):
         self.request_id = request_id or uuid.uuid4()
         self.channel = channel
+        self.actor = actor
         self.stores = set()
         self.writes = 0
         self.error = None
@@ -63,6 +66,12 @@ _current = contextvars.ContextVar('hub_audit', default=None)
 def request_id():
     ctx = _current.get()
     return ctx.request_id if ctx else None
+
+
+def actor():
+    """Quién origina la operación en curso (None si no hay contexto o identidad)."""
+    ctx = _current.get()
+    return ctx.actor if ctx else None
 
 
 def note_error(message):
@@ -194,8 +203,8 @@ def _begin_write(code, mutation, resources, document, variables):
         ctx.writes += 1
         ctx.stores.add(code)
     ok, row = _run(lambda c: c.execute(
-        'INSERT INTO audit_shopify_writes(request_id,store_code,mutation,resource_gids,document,variables) VALUES(%s,%s,%s,%s,%s,%s) RETURNING id',
-        (ctx.request_id if ctx else uuid.uuid4(), code, mutation, resources, document, Jsonb(variables))).fetchone())
+        'INSERT INTO audit_shopify_writes(request_id,store_code,mutation,resource_gids,document,variables,actor) VALUES(%s,%s,%s,%s,%s,%s,%s) RETURNING id',
+        (ctx.request_id if ctx else uuid.uuid4(), code, mutation, resources, document, Jsonb(variables), ctx.actor if ctx else None)).fetchone())
     if not ok:
         _lost['writes'] += 1
         log.error('Escritura sin auditar: %s %s %s', code, mutation, resources[:5])
@@ -292,15 +301,15 @@ _writer_lock = threading.Lock()
 _writer = None
 _flush_lock = threading.Lock()
 _pending = []
-EVENT_SQL = ('INSERT INTO audit_events(at,request_id,channel,tool,action,mcp_tool,is_write,status,duration_ms,stores,detail,error) '
-             'VALUES(to_timestamp(%s),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)')
+EVENT_SQL = ('INSERT INTO audit_events(at,request_id,channel,tool,action,mcp_tool,is_write,status,duration_ms,stores,detail,error,actor) '
+             'VALUES(to_timestamp(%s),%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)')
 
 
 def record(ctx, tool, action, is_write, status=None, duration_ms=None, mcp_tool=None, detail=None, error=None):
     global _writer
     try:
         _events.put_nowait((time.time(), ctx.request_id, ctx.channel, tool, action, mcp_tool, is_write, status, duration_ms,
-                            sorted(ctx.stores), Jsonb(detail or {}), clean_text(error)[:500] if error else None))
+                            sorted(ctx.stores), Jsonb(detail or {}), clean_text(error)[:500] if error else None, ctx.actor))
     except queue.Full:
         _lost['events'] += 1
         return
@@ -348,7 +357,7 @@ def _write_loop():
 @contextmanager
 def background(tool, action):
     """Trabajo de fondo. Solo deja evento si hizo algo (job.worked, escrituras o excepción)."""
-    ctx = Context('fondo')
+    ctx = Context('fondo', actor='sistema')
     token = _current.set(ctx)
     started = time.monotonic()
     try:
@@ -430,11 +439,13 @@ class Middleware:
     async def __call__(self, scope, receive, send):
         path = scope.get('path', '')
         # Consultar el propio informe no infla las cifras: solo cuenta abrir su pantalla.
-        if scope['type'] != 'http' or not (path.startswith('/api/') or path in PAGES) or path.startswith('/api/usage/'):
+        if scope['type'] != 'http' or not (path.startswith('/api/') or path in PAGES) or path.startswith('/api/usage/') or path == '/api/whoami':
             return await self.app(scope, receive, send)
         try:
             headers = {k.decode('latin-1').lower(): v.decode('latin-1') for k, v in scope.get('headers', [])}
-            ctx = Context(_channel(scope['method'], path, headers))
+            ctx = Context(_channel(scope['method'], path, headers), actor=scope.get('hub_actor'))
+            if ctx.channel == 'mcp' and identity.REQUIRE and not (ctx.actor or '').startswith('mcp:'):
+                ctx.channel = 'api'  # la cabecera X-Hub-Channel la puede enviar cualquiera; solo el MCP con token es canal mcp
         except Exception:  # noqa: BLE001
             log.exception('No se pudo iniciar la auditoría de la petición')
             return await self.app(scope, receive, send)

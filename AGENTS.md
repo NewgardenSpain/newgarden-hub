@@ -6,7 +6,7 @@
 - `hub/worker.py` handles sequential translation jobs, DeepL requests, and output validation.
 - `hub/db.py` manages PostgreSQL connections and startup migrations; `hub/schema.json` describes translation output.
 - `migrations/` contains ordered SQL migrations. Add the next numbered file, such as `006_descriptive_name.sql`; applied migrations are recorded and should not be rewritten.
-- `scripts/` contains backup and restore utilities. `.github/workflows/deploy.yml` deploys pushes to `main`.
+- `scripts/` contains backup and restore utilities. `deploy/` holds the `ng-deploy` files (the old GitHub Actions deploy workflow was removed).
 
 ## Build, Test, and Development Commands
 
@@ -31,8 +31,8 @@ No automated test framework, test directory, or coverage threshold is configured
 
 ## Commit & Pull Request Guidelines
 
-Recent commits use short subjects, mostly Spanish, such as `Arreglo traducción por lotes`; no Conventional Commits pattern is established. PRs should describe behavior changes, link relevant issues, list validation, and include screenshots for UI changes. Highlight migrations and configuration changes. Pushes to `main` automatically deploy, so review deployment impact before merging.
+Recent commits use short subjects, mostly Spanish, such as `Arreglo traducción por lotes`; no Conventional Commits pattern is established. PRs should describe behavior changes, link relevant issues, list validation, and include screenshots for UI changes. Highlight migrations and configuration changes. Pushes to `main` no longer deploy anything: deploying is a manual `ng-update` (see `deploy/README.md`).
 
 ## Security & Configuration
 
-Never commit `.env`, credentials, logs, or database dumps. Keep credentials server-side. Per management policy, the previous mandatory human approval before Shopify writes no longer applies: the process was tested and must be fast, so do not add intermediate confirmation steps for Shopify writes (direct publication and the MCP write tools act on the requested operation). Review of translated content happens in Shopify. The app has no login: retain localhost binding or protected LAN access. Back up data before migrations or destructive restores.
+Never commit `.env`, credentials, logs, or database dumps. Keep credentials server-side. Per management policy, the previous mandatory human approval before Shopify writes no longer applies: the process was tested and must be fast, so do not add intermediate confirmation steps for Shopify writes (direct publication and the MCP write tools act on the requested operation). Review of translated content happens in Shopify. The app has no login of its own: it is published only behind the Entra SSO of the Newgarden perimeter (private route, `deploy/`), and `HUB_REQUIRE_IDENTITY=1` makes it reject any request without that identity. Every action is attributed to the user (`audit_events.actor`, `admin_operations.operator`); MCP clients use personal tokens (`scripts/mcp_tokens.py`). Never bind the app or MCP to a host port. Deployment is `ng-deploy`/`ng-update` (see `deploy/README.md`); there is no CI deploy workflow. Back up data before migrations or destructive restores.

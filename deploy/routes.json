@@ -1,0 +1,4 @@
+[
+  {"path": "/", "service": "app", "port": 8080, "auth": "private", "health_path": "/health"},
+  {"host": "cloud-content-hub-mcp.newgarden.es", "path": "/mcp", "service": "mcp", "port": 8765, "auth": "service", "health_path": "/mcp/health", "origin_status": [200]}
+]

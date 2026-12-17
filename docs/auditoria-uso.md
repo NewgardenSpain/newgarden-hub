@@ -8,7 +8,7 @@
 2. **Cambios:** qué se ha escrito en Shopify, en qué tienda y recurso, cuándo, desde qué canal y con qué resultado.
 3. **Fiabilidad:** qué falla, con qué error y cuánto tarda.
 
-Se audita el **uso, no quién lo usa**: no se guardan personas, IPs ni identificadores de equipo. El informe semanal queda fuera por ahora.
+**Actualización 2026-12-17:** con el hub tras el SSO, cada acción se atribuye al usuario (`actor`: correo del SSO, `mcp:<etiqueta>` para el MCP con token personal, `sistema` para procesos de fondo). Sigue sin guardarse IPs ni identificadores de equipo. Antes de esa fecha el campo `actor` es nulo. Se audita el uso y quién lo hace. El informe semanal queda fuera por ahora.
 
 ## 2. Situación actual (comprobada en código, base de datos y contenedores)
 

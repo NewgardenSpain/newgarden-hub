@@ -1,5 +1,7 @@
 # Newgarden Content Hub (piloto aislado)
 
+> **Despliegue actual (2026-12-17):** se publica con `ng-deploy` detrás del SSO de Entra en `https://cloud-content-hub.newgarden.es`, con el MCP en `https://cloud-content-hub-mcp.newgarden.es/mcp` (token personal por usuario) y las credenciales de Shopify, DeepL y galería servidas por Platform. Ver `deploy/README.md`. Las instrucciones de abajo sobre `127.0.0.1`, la LAN `192.168.1.202` y el MCP sin autenticación describen el montaje anterior y ya no se aplican a producción.
+
 Servicio separado del Compose existente del directorio padre. Cola persistente secuencial, aprobación campo a campo opcional y publicación directa a Shopify (`auto_apply`, o desde el editor y el MCP) sin aprobación previa obligatoria. El worker por lotes requiere DeepL API (`TRANSLATION_PROVIDER=deepl`); no genera traducciones de muestra. La clave DeepL se configura en el `.env` local y solo se entrega al worker; no se incluye en el repositorio ni en el código del navegador.
 
 ## Descubrimiento realizado

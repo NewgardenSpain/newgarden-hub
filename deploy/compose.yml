@@ -1,0 +1,130 @@
+# Compose de entrega para `ng-deploy content-hub --compose deploy/compose.yml` (herramientas 0.5.0-rc1).
+# Las herramientas añaden la red de entrada, las etiquetas de Traefik y las rutas; aquí no van puertos ni etiquetas.
+# Secretos en /etc/newgarden/apps/content-hub/ (root, 0400); ver deploy/README.md.
+name: content-hub
+
+x-app: &app
+  image: newgarden-content-hub:1.0.0
+  restart: unless-stopped
+  read_only: true
+  tmpfs:
+    - /tmp
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  app:
+    <<: *app
+    command: ["uvicorn", "hub.app:app", "--host", "0.0.0.0", "--port", "8080", "--proxy-headers", "--forwarded-allow-ips", "*"]
+    env_file:
+      - path: /etc/newgarden/apps/content-hub/app.env
+        format: raw
+    environment:
+      HUB_REQUIRE_IDENTITY: "1"
+      TRANSLATION_PROVIDER: deepl
+      SIMULATION: "false"
+    volumes:
+      - gallery:/data/galeria
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [backend, egress]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    mem_limit: 2g
+    cpus: 2
+    pids_limit: 512
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+  worker:
+    <<: *app
+    command: ["python", "-m", "hub.worker"]
+    user: "1001:1001"
+    env_file:
+      - path: /etc/newgarden/apps/content-hub/app.env
+        format: raw
+    environment:
+      TRANSLATION_PROVIDER: deepl
+      SIMULATION: "false"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks: [backend, egress]
+    mem_limit: 1g
+    cpus: 1
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "5" }
+
+  # MCP para Codex y Claude Code. Sin salida a Internet y sin acceso a la base: solo habla con `app`.
+  # Cada petición exige un token personal (scripts/mcp_tokens.py) que valida el hub.
+  mcp:
+    <<: *app
+    command: ["uvicorn", "scripts.content_hub_mcp_http:app", "--host", "0.0.0.0", "--port", "8765"]
+    env_file:
+      - path: /etc/newgarden/apps/content-hub/mcp.env
+        format: raw
+    environment:
+      CONTENT_HUB_URL: http://app:8080
+      MCP_REQUIRE_TOKEN: "1"
+      MCP_ALLOWED_HOSTS: cloud-content-hub-mcp.newgarden.es
+    depends_on:
+      app:
+        condition: service_healthy
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health', timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    mem_limit: 512m
+    cpus: 1
+    pids_limit: 128
+
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: contenthub
+      POSTGRES_DB: contenthub
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets:
+      - postgres_password
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    networks: [backend]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 4g
+    cpus: 4
+    pids_limit: 512
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U contenthub -d contenthub"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+    logging:
+      driver: json-file
+      options: { max-size: "10m", max-file: "3" }
+
+networks:
+  backend:
+    internal: true
+  egress: {}
+
+volumes:
+  pgdata:
+  gallery:
+
+secrets:
+  postgres_password:
+    file: /etc/newgarden/apps/content-hub/postgres_password
