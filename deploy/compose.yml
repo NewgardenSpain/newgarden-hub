@@ -3,19 +3,16 @@
 # Secretos en /etc/newgarden/apps/content-hub/ (root, 0400); ver deploy/README.md.
 name: content-hub
 
-x-app: &app
-  image: newgarden-content-hub:1.0.0
-  restart: unless-stopped
-  read_only: true
-  tmpfs:
-    - /tmp
-  cap_drop: [ALL]
-  security_opt:
-    - no-new-privileges:true
-
 services:
   app:
-    <<: *app
+    image: newgarden-content-hub:1.0.0
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     command: ["uvicorn", "hub.app:app", "--host", "0.0.0.0", "--port", "8080", "--proxy-headers", "--forwarded-allow-ips", "*"]
     env_file:
       - path: /etc/newgarden/apps/content-hub/app.env
@@ -44,7 +41,14 @@ services:
       options: { max-size: "10m", max-file: "5" }
 
   worker:
-    <<: *app
+    image: newgarden-content-hub:1.0.0
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     command: ["python", "-m", "hub.worker"]
     user: "1001:1001"
     env_file:
@@ -67,7 +71,14 @@ services:
   # MCP para Codex y Claude Code. Sin salida a Internet y sin acceso a la base: solo habla con `app`.
   # Cada petición exige un token personal (scripts/mcp_tokens.py) que valida el hub.
   mcp:
-    <<: *app
+    image: newgarden-content-hub:1.0.0
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     command: ["uvicorn", "scripts.content_hub_mcp_http:app", "--host", "0.0.0.0", "--port", "8765"]
     env_file:
       - path: /etc/newgarden/apps/content-hub/mcp.env
