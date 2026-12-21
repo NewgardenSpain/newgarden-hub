@@ -1849,9 +1849,8 @@ CREATE_VARIANTS_MUTATION='mutation CreateVariants($productId: ID!, $variants: [P
 UPDATE_VARIANTS_MUTATION='mutation UpdateDefaultVariant($productId: ID!, $variants: [ProductVariantsBulkInput!]!) { productVariantsBulkUpdate(productId: $productId, variants: $variants) { productVariants { id } userErrors { field message } } }'
 DELETE_PRODUCT_MUTATION='mutation RollbackProduct($input: ProductDeleteInput!) { productDelete(input: $input) { deletedProductId userErrors { field message } } }'
 
-GALLERY_APP_URL=os.getenv('GALLERY_APP_URL','https://galeria-de-variantes.vercel.app').rstrip('/')
-# Las organizaciones fuera de Europa tienen su propia instancia de la app (una rama y un proyecto de Vercel cada una).
-GALLERY_INSTANCE_URLS={'MX':'https://galeria-de-variantes-mx.vercel.app','UK':'https://galeria-de-variantes-uk.vercel.app','USA':'https://galeria-de-variantes-usa.vercel.app'}
+# Una sola instancia en el VPS sirve a las cuatro organizaciones (antes, un proyecto de Vercel por organización).
+GALLERY_APP_URL=os.getenv('GALLERY_APP_URL','https://cloud-galeria-de-variantes.newgarden.es').rstrip('/')
 
 _APP_SHOP_CACHE={}
 def gallery_shop_domain(store):
@@ -1866,9 +1865,9 @@ def gallery_shop_domain(store):
 
 def gallery_app_call(method,params=None,body=None,store_code=None):
     """Llama a /api/variant-galleries de la app «galería de variantes» (los metacampos $app solo los lee/escribe esa app).
-    Todas las instancias comparten la clave `gallery_api_key` de Platform (verificado en MX/UK/USA); GALLERY_APP_URL_<TIENDA> permite sobreescribir la URL."""
+    La clave es `gallery_api_key` de Platform; GALLERY_APP_URL_<TIENDA> permite sobreescribir la URL de una tienda."""
     code=(store_code or '').upper()
-    base=(os.getenv(f'GALLERY_APP_URL_{code}','').strip() or GALLERY_INSTANCE_URLS.get(code) or GALLERY_APP_URL).rstrip('/')
+    base=(os.getenv(f'GALLERY_APP_URL_{code}','').strip() or GALLERY_APP_URL).rstrip('/')
     key=platform_client.secret('gallery_api_key')
     if not key: raise HTTPException(503,'La clave de la galería no está disponible en Platform')
     url=base+'/api/variant-galleries'+('?'+urlencode(params) if params else '')
